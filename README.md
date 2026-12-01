@@ -166,7 +166,9 @@ pio run -d examples/esp32_link
 
 `make firmware` expects `pio` at `~/.local/bin/pio`. Override with `make firmware PIO=/path/to/pio`.
 
-The Mega example talks on `Serial1` (TX1 pin 18, RX1 pin 19) at 115200 and prints on `Serial`. Those pads are fixed in the chip. The ESP32 example calls `rover_transport_begin(Serial1, baud)`, which uses `ROVER_TRANSPORT_RX_PIN` / `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). Override either macro, or pass pads to `rover_transport_begin(port, baud, rx, tx)`. GPIO6–11 fail the build and make `rover_transport_begin` return false. `transport_start()` on ESP32 uses the same call, so `transport_init` does not follow a core UART1 default.
+The Mega example talks on `Serial1` (TX1 pin 18, RX1 pin 19) at 115200 and prints on `Serial`. Those pads are fixed in the chip. The ESP32 example calls `rover_transport_begin(Serial1, baud)`, which uses `ROVER_TRANSPORT_RX_PIN` / `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). Override either macro, or pass pads to `rover_transport_begin(port, baud, rx, tx)`. GPIO6–11 fail the build and make `rover_transport_begin` return false. GPIO34–39 are input-only: legal as RX, rejected as TX, at compile time for the macros and at run time for `rover_transport_begin` arguments. `transport_start()` on ESP32 uses the same call, so `transport_init` does not follow a core UART1 default.
+
+Linking the library into `tracked_rover` does not by itself drive those pins. `VEHICLE_STATE::BOOTING` in `lib/system/vehicle_state_machine.cpp` calls `user_enable_simulation()` after `transport_init`. That sets `fifo_user_requested`. `run_simulations()` then calls `transport_set_fifo()`, and the state machines talk to the in-RAM loopback instead of `Serial1`. To use the harness, remove that boot call and leave `transport_set_default()` / `transport_init(COMS_PORT_BAUD)` in place. Keep the FIFO for an explicit self-test (`request_fifo_test_simulation()`), which `run_simulations()` puts back on the UART when the request is cleared. The firmware change is described in [docs/MIGRATION.md](docs/MIGRATION.md). This repository does not edit `tracked_rover`.
 
 `examples/esp32_link/platformio.ini` pins `platform = espressif32@9.0.0` (Arduino-ESP32 4.0.0). That pin is provisional: it is the version the size table below was built with, and the owner has not chosen a final platform. The Mega example pins `atmelavr@5.3.0` for the same reason.
 
@@ -177,7 +179,7 @@ Measured with `pio run` on those pins (sketch plus Arduino core, not the library
 | `megaatmega2560` | atmelavr 5.3.0, avr-gcc 7.3.0, Arduino AVR 5.4.0 | 6632 / 253952 bytes | 671 / 8192 bytes |
 | `esp32dev` | espressif32 9.0.0, Arduino-ESP32 4.0.0, xtensa-esp-elf 15.2.0 | 288053 / 1310720 bytes | 23360 / 327680 bytes |
 
-GitHub Actions runs `make test` and both `pio run` invocations, and prints the `RAM:` / `Flash:` lines. See `.github/workflows/ci.yml`.
+`.github/workflows/ci.yml` runs `make test` and both `pio run` invocations, and prints the `RAM:` / `Flash:` lines. Origin does not execute that file on its own. A CI app installed on this repository (Depot, Buildkite, CircleCI, or another Origin CI app) has to run it and report check runs. None is connected: `checks` on `main` is empty.
 
 ## Behaviour kept on purpose, and small fixes
 

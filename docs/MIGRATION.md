@@ -13,7 +13,7 @@ transport_set_default();
 transport_init(COMS_PORT_BAUD);
 ```
 
-`COMS_PORT` is `Serial1`. `COMS_PORT_BAUD` is 115200. The boot path then calls `user_enable_simulation()`, and `run_simulations()` swaps the live port to the software FIFO. Until that call is removed, the UART pins stay quiet even after this library is linked. That is existing behaviour, not a change in the library. `transport_set_fifo()` / `fifo_io_uart_engine_update()` still implement that loopback (128 bytes on ESP32).
+`COMS_PORT` is `Serial1`. `COMS_PORT_BAUD` is 115200. Linking this library does not by itself put bytes on those pins. The boot state still calls `user_enable_simulation()`, and the next `run_simulations()` moves the live port onto the software FIFO. See [Software FIFO hides Serial1](#software-fifo-hides-serial1). `transport_set_fifo()` / `fifo_io_uart_engine_update()` still implement that loopback (128 bytes on ESP32).
 
 ### 1. Depend on the library
 
@@ -89,7 +89,27 @@ Do not move `messages.h` into this library. Type ids are the protocol. The Mega 
 pio run -e esp32dev
 ```
 
-On ESP32, `transport_init` / `transport_start` calls `rover_transport_begin(port, baud)`, which opens `COMS_PORT` on `ROVER_TRANSPORT_RX_PIN` and `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). It does not call `begin(baud)` alone, so a core upgrade cannot move UART1 onto GPIO6–11. Change the pads with `build_flags` (`-DROVER_TRANSPORT_RX_PIN` / `-DROVER_TRANSPORT_TX_PIN`) when the compatibility `transport_init` path starts the port. A sketch that owns the port itself calls `rover_transport_begin(Serial1, baud, rx, tx)` and does not also call `transport_start`. That function returns false for a negative pin or for GPIO6–11 and does not call `begin`. The Mega has no pin arguments: `transport_start` calls `Serial1.begin(baud)` and the pads stay TX1=18, RX1=19.
+On ESP32, `transport_init` / `transport_start` calls `rover_transport_begin(port, baud)`, which opens `COMS_PORT` on `ROVER_TRANSPORT_RX_PIN` and `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). It does not call `begin(baud)` alone, so a core upgrade cannot move UART1 onto GPIO6–11. Change the pads with `build_flags` (`-DROVER_TRANSPORT_RX_PIN` / `-DROVER_TRANSPORT_TX_PIN`) when the compatibility `transport_init` path starts the port. A sketch that owns the port itself calls `rover_transport_begin(Serial1, baud, rx, tx)` and does not also call `transport_start`. That function returns false, and does not call `begin`, when a pin is negative, when either pin is GPIO6–11, or when TX is input-only GPIO34–39. GPIO34–39 are accepted as RX. The Mega has no pin arguments: `transport_start` calls `Serial1.begin(baud)` and the pads stay TX1=18, RX1=19.
+
+### Software FIFO hides Serial1
+
+`lib/system/vehicle_state_machine.cpp`, in `VEHICLE_STATE::BOOTING`, does this today:
+
+```cpp
+transport_set_default();          // select the UART
+transport_init(COMS_PORT_BAUD);   // Serial1.begin
+user_enable_simulation();         // marked delete once the web UI owns it
+```
+
+`user_enable_simulation()` in `lib/simulation/simulation.cpp` sets `fifo_user_requested`. `run_core_functions()` ticks the transport first, then calls `run_simulations()`. On the loop after boot, `run_simulations()` sees the request, calls `transport_set_fifo()`, and from then on `update_rx_fsm` / `update_tx_fsm` read and write the in-RAM loopback. `fifo_io_uart_engine_update()` copies TX bytes back to RX. `Serial1` is open and silent.
+
+What the ESP32 firmware has to change when it adopts this library, so the harness is the link under test:
+
+- Remove `user_enable_simulation()` from the booting state. Leave `transport_set_default()` and `transport_init(COMS_PORT_BAUD)` so `Serial1` stays selected.
+- Keep `run_simulations()`, `request_fifo_test_simulation()`, and `transport_set_fifo()` for a self-test that asks for the loopback. Clearing that request makes `run_simulations()` call `transport_set_uart()` again.
+- Do not delete the FIFO. The library still provides it. The boot path is what hides the UART, not the existence of the loopback.
+
+This repository does not make that edit. `tracked_rover` stays as it is.
 
 ## Rover_real_time_interface_controler (Mega 2560)
 
@@ -168,7 +188,7 @@ Mega GND         ------------------------  ESP32 GND
 
 Both ends are 115200 8N1. Mega TX1 is 5 V. GPIO26 is not 5 V tolerant, so Mega TX to ESP32 RX is a resistor divider. A typical divider is 1 kΩ from pin 18 to GPIO26 and 2 kΩ from GPIO26 to ground, which is about 3.3 V from 5 V. Mega RX1 reading ESP32 GPIO27 (3.3 V) directly is generally fine. Share ground.
 
-The configured ESP32 pads are `ROVER_TRANSPORT_RX_PIN` 26 and `ROVER_TRANSPORT_TX_PIN` 27. To move them, set the macros in `build_flags` or call `rover_transport_begin(Serial1, baud, rx, tx)` on the ESP32 only. GPIO6–11 are rejected. `DEBUG_PORT_RX_PIN` / `DEBUG_PORT_TX_PIN` in `tracked_rover` (GPIO 16/17 on `main`, GPIO 3/1 on `esp32-ota`) are not the link pins and are not read by this library. The Mega offers no pin override.
+The configured ESP32 pads are `ROVER_TRANSPORT_RX_PIN` 26 and `ROVER_TRANSPORT_TX_PIN` 27. To move them, set the macros in `build_flags` or call `rover_transport_begin(Serial1, baud, rx, tx)` on the ESP32 only. GPIO6–11 are rejected for either direction. GPIO34–39 are input-only: allowed as RX, rejected as TX. `DEBUG_PORT_RX_PIN` / `DEBUG_PORT_TX_PIN` in `tracked_rover` (GPIO 16/17 on `main`, GPIO 3/1 on `esp32-ota`) are not the link pins and are not read by this library. The Mega offers no pin override.
 
 `examples/esp32_link` pins `platform = espressif32@9.0.0` (Arduino-ESP32 4.0.0). That version is provisional. Older 2.x cores defaulted UART1 to GPIO9/GPIO10, which this library will not select.
 
@@ -180,6 +200,6 @@ The configured ESP32 pads are `ROVER_TRANSPORT_RX_PIN` 26 and `ROVER_TRANSPORT_T
 
 The PlatformIO / Arduino-ESP32 version is not chosen. This tree pins `espressif32@9.0.0` (Arduino-ESP32 4.0.0) so the measured build can be repeated. Licence is GPL-3.0. ESP32 UART1 defaults are GPIO26 RX and GPIO27 TX.
 
-- `user_enable_simulation()` in the ESP32 boot state hides the UART. Remove it when the harness is the thing under test.
+- `user_enable_simulation()` in the ESP32 boot state still hides Serial1 until that call is removed. The steps are under [Software FIFO hides Serial1](#software-fifo-hides-serial1).
 - The UNO env in `tracked_rover/platformio.ini` is not served by this library.
 - `transport_get_frame` still copies the RX struct when the application forgot to check `frame_available()`. New code should use `TransportLink::getFrame`, which returns false instead.
