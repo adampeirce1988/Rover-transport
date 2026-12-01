@@ -19,4 +19,4 @@ cfg.baud = 115200;
 rover.begin(cfg);
 ```
 
-The software loopback and the transmit fault injector were part of the old self-test shim. They are not in this version.
+The software loopback is not in this version. Transmit fault injection is still there, as `rover.setFaults()`. The mode numbers match the old `TX_FAULT_MODE`. See the README.

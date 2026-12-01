@@ -137,6 +137,51 @@ rover.begin();
 
 `setBaud` and a successful `setPins` take effect straight away when the link is already open. On the Mega `setPins` only stores the numbers; the chip cannot move Serial1.
 
+## Fault injection
+
+This is the old diagnostics injector (`set_tx_fault_injection_active`). It is compiled in on both boards and does nothing until you arm it. `send()` then checks one flag. Automatic ack replies are left alone, so the link still answers the other board.
+
+The checksum is written first, then the chosen field is changed. A retry sends that same damaged frame again. The mode numbers are the old `TX_FAULT_MODE` values.
+
+| Mode | Number | What changes |
+| --- | --- | --- |
+| `ROVER_FAULT_OFF` | 0 | nothing |
+| `ROVER_FAULT_TYPE` | 1 | type byte becomes `value` |
+| `ROVER_FAULT_ACK` | 2 | ack byte becomes `value` |
+| `ROVER_FAULT_ID` | 3 | id byte becomes `value`, so the real ack no longer matches |
+| `ROVER_FAULT_LENGTH` | 4 | length becomes a different value, 0 to 6 |
+| `ROVER_FAULT_LENGTH_OVER` | 5 | length byte becomes 7 |
+| `ROVER_FAULT_CRC_BIT` | 6 | one bit of the CRC flips |
+| `ROVER_FAULT_CRC` | 7 | CRC byte becomes `value` |
+| `ROVER_FAULT_DATA_BIT` | 8 | one payload bit flips |
+| `ROVER_FAULT_DATA` | 9 | one payload byte is replaced |
+
+`count` is how many queued frames to damage (1 is the old one-shot). `0` keeps going until `clearFaults()`. `every` damages each Nth `send()`. The old self-test counted that itself; a diag line can set it here. The injector does not delay a frame or throw one away. Changing the id or the ack byte is what makes an ack look missing.
+
+```cpp
+// USB serial line from a diag terminal: "fault 7 0" or "fault off" or "fault?".
+void handleDiag(const char* line) {
+  if (strcmp(line, "fault off") == 0) {
+    rover.clearFaults();
+    return;
+  }
+  if (strcmp(line, "fault?") == 0) {
+    RoverFaultStats stats = rover.faultStats();
+    Serial.print(F("applied "));
+    Serial.println(stats.applied);
+    return;
+  }
+  if (strncmp(line, "fault ", 6) == 0) {
+    RoverFaultConfig cfg;
+    cfg.mode = static_cast<RoverFault>(atoi(line + 6));  // 1..9, same as before
+    const char* value = strchr(line + 6, ' ');
+    cfg.value = (value == nullptr) ? 0 : atoi(value + 1);
+    cfg.count = 1;   // next frame only
+    rover.setFaults(cfg);
+  }
+}
+```
+
 ## Frame format
 
 | Offset | Field | Bytes | |
@@ -183,8 +228,8 @@ Those commands, sketch plus Arduino core, measure:
 
 | Board | Toolchain | Flash | RAM |
 | --- | --- | --- | --- |
-| Mega 2560 | atmelavr 5.3.0 | 5196 / 253952 bytes | 455 / 8192 bytes |
-| ESP32 | espressif32 9.0.0 | 287569 / 1310720 bytes | 23328 / 327680 bytes |
+| Mega 2560 | atmelavr 5.3.0 | 5914 / 253952 bytes | 471 / 8192 bytes |
+| ESP32 | espressif32 9.0.0 | 288069 / 1310720 bytes | 23344 / 327680 bytes |
 
 Arduino IDE: copy or symlink this folder into `Arduino/libraries/RoverTransport`, then `#include <RoverLink.h>`.
 

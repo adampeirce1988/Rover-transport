@@ -58,6 +58,41 @@ enum RoverAck : uint8_t {
   ROVER_ACK_NACK = 3       // the other side refused the frame
 };
 
+// Diagnostic faults. The numbers match the old TX_FAULT_MODE values, so a
+// diag command can keep sending the same integer it used to.
+// Off until setFaults(). The checksum is filled in first, then the chosen
+// field is changed, so the other board normally rejects the frame.
+enum RoverFault : uint8_t {
+  ROVER_FAULT_OFF = 0,
+  ROVER_FAULT_TYPE = 1,         // type byte becomes value
+  ROVER_FAULT_ACK = 2,          // ack byte becomes value
+  ROVER_FAULT_ID = 3,           // id byte becomes value (the ack then misses)
+  ROVER_FAULT_LENGTH = 4,       // length becomes some other value, 0..6
+  ROVER_FAULT_LENGTH_OVER = 5,  // length byte becomes 7
+  ROVER_FAULT_CRC_BIT = 6,      // flip one bit of the CRC
+  ROVER_FAULT_CRC = 7,          // CRC byte becomes value
+  ROVER_FAULT_DATA_BIT = 8,     // flip one bit in the payload
+  ROVER_FAULT_DATA = 9          // replace one payload byte
+};
+
+// How setFaults() should mis-send. Defaults arm nothing.
+// count 1 is the old one-shot injector. count 0 stays on until clearFaults().
+// every N corrupts each Nth send() (the self-test used to count this itself).
+struct RoverFaultConfig {
+  RoverFault mode = ROVER_FAULT_OFF;
+  uint8_t value = 0;
+  uint16_t every = 1;
+  uint16_t count = 1;
+};
+
+// What the injector has done since the last setFaults() or clearFaults().
+// remaining is 0 while active when count was 0 ("until clear").
+struct RoverFaultStats {
+  bool active;
+  uint16_t applied;
+  uint16_t remaining;
+};
+
 // Why update() dropped something, or why a confirmed send gave up.
 enum RoverLinkError : uint8_t {
   ROVER_OK = 0,
@@ -163,6 +198,17 @@ class RoverLink {
   // Keep it short, and do not call update() from it.
   void onAck(void (*callback)());
 
+  // Optional diagnostics, compiled in on both boards and idle until used.
+  // send() checks one flag; with the fault off that is the whole cost.
+  // Corrupts frames you queue. Automatic ack replies are not touched.
+  // A USB diag line can call these. See the README for an example.
+  void setFaults(const RoverFaultConfig& cfg);
+  void clearFaults();
+  RoverFaultStats faultStats() const;
+  // Restarts the random choices used by the LENGTH, CRC_BIT, and DATA modes.
+  // seed 0 selects the built-in starting value.
+  void setFaultSeed(uint32_t seed);
+
   // Call from loop(). Reads whatever the UART has buffered, writes at most
   // one outgoing frame (an ack reply, then a retry, then your message),
   // and returns the latest problem seen on this call.
@@ -189,6 +235,8 @@ class RoverLink {
 
   void openUart();
   void queueResponse(uint8_t type, uint8_t id);
+  void applyFault(RoverFrame& frame);
+  uint32_t faultRandom(uint32_t minInclusive, uint32_t maxExclusive);
   void writeFrame(const RoverFrame& frame);
   void readIncoming(RoverLinkError& err);
   void takeByte(uint8_t byte, RoverLinkError& err);
@@ -224,6 +272,15 @@ class RoverLink {
   bool priorityWaiting_;
   bool ackWaiting_;
   bool ackSeen_;
+
+  RoverFault faultMode_;
+  uint8_t faultValue_;
+  uint16_t faultEvery_;
+  uint16_t faultCount_;
+  uint16_t faultRemaining_;
+  uint16_t faultSeen_;
+  uint16_t faultApplied_;
+  uint32_t faultRng_;
 };
 
 #endif

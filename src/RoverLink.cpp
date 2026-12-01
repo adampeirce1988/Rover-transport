@@ -75,7 +75,15 @@ RoverLink::RoverLink(HardwareSerial& port)
       outgoingWaiting_(false),
       priorityWaiting_(false),
       ackWaiting_(false),
-      ackSeen_(false) {}
+      ackSeen_(false),
+      faultMode_(ROVER_FAULT_OFF),
+      faultValue_(0),
+      faultEvery_(1),
+      faultCount_(0),
+      faultRemaining_(0),
+      faultSeen_(0),
+      faultApplied_(0),
+      faultRng_(0xA5A5A5A5UL) {}
 
 bool RoverLink::begin() { return begin(config_); }
 
@@ -123,6 +131,129 @@ void RoverLink::setByteGap(uint16_t byteGapMs) { config_.byteGapMs = byteGapMs; 
 
 void RoverLink::onAck(void (*callback)()) { ackCallback_ = callback; }
 
+void RoverLink::setFaults(const RoverFaultConfig& cfg) {
+  if (cfg.mode == ROVER_FAULT_OFF || cfg.mode > ROVER_FAULT_DATA) {
+    clearFaults();
+    return;
+  }
+  faultMode_ = cfg.mode;
+  faultValue_ = cfg.value;
+  faultEvery_ = (cfg.every == 0) ? 1 : cfg.every;
+  faultCount_ = cfg.count;
+  faultRemaining_ = cfg.count;
+  faultSeen_ = 0;
+  faultApplied_ = 0;
+}
+
+void RoverLink::clearFaults() {
+  faultMode_ = ROVER_FAULT_OFF;
+  faultValue_ = 0;
+  faultEvery_ = 1;
+  faultCount_ = 0;
+  faultRemaining_ = 0;
+  faultSeen_ = 0;
+  faultApplied_ = 0;
+}
+
+RoverFaultStats RoverLink::faultStats() const {
+  RoverFaultStats stats;
+  stats.active = (faultMode_ != ROVER_FAULT_OFF);
+  stats.applied = faultApplied_;
+  stats.remaining = stats.active ? faultRemaining_ : 0;
+  return stats;
+}
+
+void RoverLink::setFaultSeed(uint32_t seed) {
+  faultRng_ = (seed == 0) ? 0xA5A5A5A5UL : seed;
+}
+
+uint32_t RoverLink::faultRandom(uint32_t minInclusive, uint32_t maxExclusive) {
+  if (maxExclusive <= minInclusive) {
+    return minInclusive;
+  }
+  faultRng_ ^= faultRng_ << 13;
+  faultRng_ ^= faultRng_ >> 17;
+  faultRng_ ^= faultRng_ << 5;
+  if (faultRng_ == 0) {
+    faultRng_ = 0xA5A5A5A5UL;
+  }
+  const uint32_t span = maxExclusive - minInclusive;
+  return minInclusive + (faultRng_ % span);
+}
+
+void RoverLink::applyFault(RoverFrame& frame) {
+  if (faultSeen_ < 0xFFFF) {
+    faultSeen_++;
+  }
+  const uint16_t every = (faultEvery_ == 0) ? 1 : faultEvery_;
+  if ((faultSeen_ % every) != 0) {
+    return;
+  }
+
+  switch (faultMode_) {
+    case ROVER_FAULT_TYPE:
+      frame.type = faultValue_;
+      break;
+    case ROVER_FAULT_ACK:
+      frame.ack = faultValue_;
+      break;
+    case ROVER_FAULT_ID:
+      frame.id = faultValue_;
+      break;
+    case ROVER_FAULT_LENGTH: {
+      uint8_t next = static_cast<uint8_t>(faultRandom(0, ROVER_MAX_DATA + 1));
+      if (next == frame.length) {
+        next = (frame.length > 0) ? static_cast<uint8_t>(frame.length - 1) : 1;
+      }
+      frame.length = next;
+      break;
+    }
+    case ROVER_FAULT_LENGTH_OVER:
+      frame.length = static_cast<uint8_t>(ROVER_MAX_DATA + 1);
+      break;
+    case ROVER_FAULT_CRC_BIT: {
+      const uint8_t bit = static_cast<uint8_t>(faultRandom(0, 8));
+      frame.crc = static_cast<uint8_t>(frame.crc ^ (1U << bit));
+      break;
+    }
+    case ROVER_FAULT_CRC:
+      frame.crc = faultValue_;
+      break;
+    case ROVER_FAULT_DATA_BIT:
+      if (frame.length > 0) {
+        const uint8_t index = static_cast<uint8_t>(faultRandom(0, frame.length));
+        const uint8_t bit = static_cast<uint8_t>(faultRandom(0, 8));
+        frame.data[index] = static_cast<uint8_t>(frame.data[index] ^ (1U << bit));
+      }
+      break;
+    case ROVER_FAULT_DATA:
+      if (frame.length > 0) {
+        const uint8_t index = static_cast<uint8_t>(faultRandom(0, frame.length));
+        uint8_t value = static_cast<uint8_t>(faultRandom(0, 256));
+        if (value == frame.data[index]) {
+          value = static_cast<uint8_t>(value + 1);
+        }
+        frame.data[index] = value;
+      }
+      break;
+    case ROVER_FAULT_OFF:
+      break;
+  }
+
+  if (faultApplied_ < 0xFFFF) {
+    faultApplied_++;
+  }
+  // count 0 stays armed. Any other count is the number of frames to change.
+  if (faultCount_ != 0) {
+    if (faultRemaining_ > 0) {
+      faultRemaining_--;
+    }
+    if (faultRemaining_ == 0) {
+      faultMode_ = ROVER_FAULT_OFF;
+    }
+  }
+}
+
 void RoverLink::openUart() {
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
   port_.begin(config_.baud, SERIAL_8N1, config_.rxPin, config_.txPin);
@@ -157,6 +288,11 @@ bool RoverLink::send(uint8_t type, const uint8_t* data, uint8_t length, uint8_t 
     outgoing_.data[i] = data[i];
   }
   outgoing_.crc = crcOf(outgoing_);
+  // One compare when diagnostics are idle. The real checksum is already
+  // stored, so changing a field makes the other board reject the frame.
+  if (faultMode_ != ROVER_FAULT_OFF) {
+    applyFault(outgoing_);
+  }
   nextId_++;
   outgoingWaiting_ = true;
   return true;

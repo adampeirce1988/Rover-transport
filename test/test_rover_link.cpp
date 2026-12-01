@@ -594,6 +594,315 @@ void testSecondFrameWaitsUntilTheFirstIsRead() {
   EXPECT(frame.data[0] == 0x02);
 }
 
+int bitsDifferent(uint8_t a, uint8_t b) {
+  int bits = 0;
+  uint8_t x = static_cast<uint8_t>(a ^ b);
+  while (x != 0) {
+    bits += (x & 1);
+    x = static_cast<uint8_t>(x >> 1);
+  }
+  return bits;
+}
+
+void testFaultsStayOffUntilAsked() {
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  RoverFaultStats stats = link.faultStats();
+  EXPECT(!stats.active);
+  EXPECT(stats.applied == 0);
+  EXPECT(stats.remaining == 0);
+
+  MemorySerial cleanPort;
+  RoverLink clean(cleanPort);
+  EXPECT(clean.begin());
+  EXPECT(clean.send(0x11));
+  EXPECT(clean.update() == ROVER_OK);
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.size() == cleanPort.written.size());
+  EXPECT(memcmp(serial.written.data(), cleanPort.written.data(), serial.written.size()) == 0);
+
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_CRC;
+  cfg.value = 0xA5;
+  link.setFaults(cfg);
+  stats = link.faultStats();
+  EXPECT(stats.active);
+  EXPECT(stats.remaining == 1);
+  cfg.mode = static_cast<RoverFault>(99);
+  link.setFaults(cfg);
+  EXPECT(!link.faultStats().active);
+}
+
+void testFaultCrcIsOneShotAndSkipsAckReplies() {
+  const uint8_t request[] = {0xFF, 0x01, 0x01, 0x01, 0x00, 0x68};
+  const uint8_t response[] = {0xFF, 0x01, 0x02, 0x01, 0x00, 0xD5};
+
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_CRC;
+  cfg.value = 0x00;
+  link.setFaults(cfg);
+
+  serial.push(request, sizeof(request));
+  EXPECT(link.update() == ROVER_OK);
+  expectTail(serial.written, response, sizeof(response));
+  EXPECT(link.faultStats().applied == 0);
+  EXPECT(link.faultStats().active);
+
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() == 0x00);
+  RoverFaultStats stats = link.faultStats();
+  EXPECT(stats.applied == 1);
+  EXPECT(!stats.active);
+
+  const size_t before = serial.written.size();
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() != 0x00);
+  EXPECT(serial.written.size() == before + 6);
+  EXPECT(link.faultStats().applied == 1);
+}
+
+void testFaultChangesTypeIdAndLengthOver() {
+  MemorySerial cleanPort;
+  RoverLink clean(cleanPort);
+  EXPECT(clean.begin());
+  const uint8_t payload[] = {0xAB};
+  EXPECT(clean.send(0x11, payload, 1));
+  EXPECT(clean.update() == ROVER_OK);
+
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_TYPE;
+  cfg.value = 0x5A;
+  link.setFaults(cfg);
+  EXPECT(link.send(0x11, payload, 1));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written[1] == 0x5A);
+  EXPECT(serial.written.back() == cleanPort.written.back());
+
+  cfg.mode = ROVER_FAULT_ID;
+  cfg.value = 0x09;
+  link.setFaults(cfg);
+  g_acks = 0;
+  link.onAck(onAck);
+  EXPECT(link.send(0x11, nullptr, 0, ROVER_ACK_REQUEST));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written[serial.written.size() - 3] == 0x09);
+
+  // The sender is waiting on id 9. An ack for id 1 must not finish the send.
+  MemorySerial peerPort;
+  RoverLink peer(peerPort);
+  EXPECT(peer.begin());
+  MemorySerial askPort;
+  RoverLink ask(askPort);
+  EXPECT(ask.begin());
+  EXPECT(ask.send(0x11, nullptr, 0, ROVER_ACK_REQUEST));
+  EXPECT(ask.update() == ROVER_OK);
+  peerPort.push(askPort.written.data(), askPort.written.size());
+  EXPECT(peer.update() == ROVER_OK);
+  serial.push(peerPort.written.data(), peerPort.written.size());
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(g_acks == 0);
+  EXPECT(link.faultStats().applied == 1);
+
+  MemorySerial overCleanPort;
+  RoverLink overClean(overCleanPort);
+  EXPECT(overClean.begin());
+  EXPECT(overClean.send(0x11, payload, 1));
+  EXPECT(overClean.update() == ROVER_OK);
+
+  MemorySerial overPort;
+  RoverLink over(overPort);
+  EXPECT(over.begin());
+  cfg.mode = ROVER_FAULT_LENGTH_OVER;
+  cfg.value = 0;
+  over.setFaults(cfg);
+  EXPECT(over.send(0x11, payload, 1));
+  EXPECT(over.update() == ROVER_OK);
+  EXPECT(overPort.written.size() == 12);
+  EXPECT(overPort.written[4] == 7);
+  EXPECT(overPort.written[5] == 0xAB);
+  EXPECT(overPort.written[6] == 0x00);
+  EXPECT(overPort.written[10] == 0x00);
+  // Checksum was computed before the length was forced to 7.
+  EXPECT(overPort.written[11] == overCleanPort.written.back());
+}
+
+void testFaultRateCountAndClear() {
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_CRC;
+  cfg.value = 0xA5;
+  cfg.every = 2;
+  cfg.count = 0;  // stay on, every second send
+  link.setFaults(cfg);
+
+  for (int i = 1; i <= 4; i++) {
+    EXPECT(link.send(0x11));
+    EXPECT(link.update() == ROVER_OK);
+    const bool faulted = (serial.written.back() == 0xA5);
+    EXPECT(faulted == (i % 2 == 0));
+  }
+  RoverFaultStats stats = link.faultStats();
+  EXPECT(stats.active);
+  EXPECT(stats.applied == 2);
+  EXPECT(stats.remaining == 0);
+
+  link.clearFaults();
+  stats = link.faultStats();
+  EXPECT(!stats.active);
+  EXPECT(stats.applied == 0);
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() != 0xA5);
+
+  cfg.every = 1;
+  cfg.count = 2;
+  link.setFaults(cfg);
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() == 0xA5);
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() == 0xA5);
+  EXPECT(!link.faultStats().active);
+  EXPECT(link.faultStats().applied == 2);
+  EXPECT(link.send(0x11));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.back() != 0xA5);
+}
+
+void testFaultRandomModesAndEmptyPayload() {
+  MemorySerial cleanPort;
+  RoverLink clean(cleanPort);
+  EXPECT(clean.begin());
+  const uint8_t payload[] = {0x00, 0x00, 0x00};
+  EXPECT(clean.send(0x11, payload, 3));
+  EXPECT(clean.update() == ROVER_OK);
+
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  link.setFaultSeed(0x12345678UL);
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_DATA_BIT;
+  link.setFaults(cfg);
+  EXPECT(link.send(0x11, payload, 3));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.size() == cleanPort.written.size());
+  EXPECT(serial.written.back() == cleanPort.written.back());
+  int changed = 0;
+  int bits = 0;
+  for (int i = 0; i < 3; i++) {
+    const uint8_t got = serial.written[5 + i];
+    if (got != 0x00) {
+      changed++;
+      bits += bitsDifferent(got, 0x00);
+    }
+  }
+  EXPECT(changed == 1);
+  EXPECT(bits == 1);
+
+  link.setFaultSeed(0x12345678UL);
+  cfg.mode = ROVER_FAULT_LENGTH;
+  link.setFaults(cfg);
+  serial.written.clear();
+  EXPECT(link.send(0x11, payload, 3));
+  EXPECT(link.update() == ROVER_OK);
+  const uint8_t firstLength = serial.written[4];
+  EXPECT(firstLength != 3);
+  EXPECT(firstLength <= ROVER_MAX_DATA);
+  link.setFaultSeed(0x12345678UL);
+  link.setFaults(cfg);
+  serial.written.clear();
+  EXPECT(link.send(0x11, payload, 3));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written[4] == firstLength);
+
+  MemorySerial dataCleanPort;
+  RoverLink dataClean(dataCleanPort);
+  EXPECT(dataClean.begin());
+  EXPECT(dataClean.send(0x11, payload, 3));
+  EXPECT(dataClean.update() == ROVER_OK);
+  MemorySerial dataPort;
+  RoverLink dataLink(dataPort);
+  EXPECT(dataLink.begin());
+  dataLink.setFaultSeed(1);
+  cfg.mode = ROVER_FAULT_DATA;
+  dataLink.setFaults(cfg);
+  EXPECT(dataLink.send(0x11, payload, 3));
+  EXPECT(dataLink.update() == ROVER_OK);
+  EXPECT(dataPort.written.back() == dataCleanPort.written.back());
+  int dataChanged = 0;
+  for (int i = 0; i < 3; i++) {
+    if (dataPort.written[5 + i] != 0x00) {
+      dataChanged++;
+    }
+  }
+  EXPECT(dataChanged == 1);
+
+  MemorySerial bitCleanPort;
+  RoverLink bitClean(bitCleanPort);
+  EXPECT(bitClean.begin());
+  EXPECT(bitClean.send(0x22));
+  EXPECT(bitClean.update() == ROVER_OK);
+  MemorySerial bitPort;
+  RoverLink bitLink(bitPort);
+  EXPECT(bitLink.begin());
+  cfg.mode = ROVER_FAULT_CRC_BIT;
+  bitLink.setFaults(cfg);
+  EXPECT(bitLink.send(0x22));
+  EXPECT(bitLink.update() == ROVER_OK);
+  EXPECT(bitsDifferent(bitPort.written.back(), bitCleanPort.written.back()) == 1);
+
+  // Empty payload: a data fault consumes the shot and leaves the bytes alone.
+  MemorySerial emptyCleanPort;
+  RoverLink emptyClean(emptyCleanPort);
+  EXPECT(emptyClean.begin());
+  EXPECT(emptyClean.send(0x33));
+  EXPECT(emptyClean.update() == ROVER_OK);
+  MemorySerial emptyPort;
+  RoverLink emptyLink(emptyPort);
+  EXPECT(emptyLink.begin());
+  cfg.mode = ROVER_FAULT_DATA_BIT;
+  emptyLink.setFaults(cfg);
+  EXPECT(emptyLink.send(0x33));
+  EXPECT(emptyLink.update() == ROVER_OK);
+  EXPECT(emptyPort.written.size() == emptyCleanPort.written.size());
+  EXPECT(memcmp(emptyPort.written.data(), emptyCleanPort.written.data(), emptyPort.written.size()) == 0);
+  EXPECT(emptyLink.faultStats().applied == 1);
+  EXPECT(!emptyLink.faultStats().active);
+}
+
+void testFaultedFrameIsWhatGetsRetried() {
+  g_test_micros = 8000;
+  MemorySerial serial;
+  RoverLink link(serial);
+  EXPECT(link.begin());
+  RoverFaultConfig cfg;
+  cfg.mode = ROVER_FAULT_CRC;
+  cfg.value = 0xA5;
+  link.setFaults(cfg);
+  EXPECT(link.send(0x11, nullptr, 0, ROVER_ACK_REQUEST));
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.size() == 6);
+  EXPECT(serial.written[5] == 0xA5);
+  g_test_micros += 65001;
+  EXPECT(link.update() == ROVER_OK);
+  EXPECT(serial.written.size() == 12);
+  EXPECT(memcmp(serial.written.data(), serial.written.data() + 6, 6) == 0);
+}
+
 void testEmptyReadLeavesFrameAlone() {
   MemorySerial serial;
   RoverLink link(serial);
@@ -625,6 +934,12 @@ int main() {
   testAvailableAbove255();
   testTwoBoards();
   testSecondFrameWaitsUntilTheFirstIsRead();
+  testFaultsStayOffUntilAsked();
+  testFaultCrcIsOneShotAndSkipsAckReplies();
+  testFaultChangesTypeIdAndLengthOver();
+  testFaultRateCountAndClear();
+  testFaultRandomModesAndEmptyPayload();
+  testFaultedFrameIsWhatGetsRetried();
   testEmptyReadLeavesFrameAlone();
 
   if (g_failures == 0) {
