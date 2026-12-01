@@ -1,0 +1,15 @@
+RoverTransport	KEYWORD1
+TransportLink	KEYWORD1
+TimedLoopback	KEYWORD1
+ArduinoStreamPort	KEYWORD1
+Frame	KEYWORD1
+encodeFrame	KEYWORD2
+decodeFrame	KEYWORD2
+queueMessage	KEYWORD2
+updateRx	KEYWORD2
+updateTx	KEYWORD2
+transport_init	KEYWORD2
+update_rx_fsm	KEYWORD2
+update_tx_fsm	KEYWORD2
+START_BYTE	LITERAL1
+MAX_PAYLOAD_LEN	LITERAL1

@@ -1,0 +1,19 @@
+{
+  "name": "RoverTransport",
+  "version": "1.0.0",
+  "description": "Shared UART transport for the ESP32 and Arduino Mega 2560 rover boards. Wire format matches tracked_rover.",
+  "keywords": "rover,uart,transport,crc,mega,esp32",
+  "authors": [
+    {
+      "name": "Adam Peirce",
+      "url": "https://github.com/adampeirce1988"
+    }
+  ],
+  "license": "UNLICENSED",
+  "frameworks": "arduino",
+  "platforms": ["atmelavr", "espressif32"],
+  "headers": "rover_transport.h",
+  "build": {
+    "srcDir": "src"
+  }
+}
