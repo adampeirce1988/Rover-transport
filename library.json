@@ -9,7 +9,7 @@
       "url": "https://github.com/adampeirce1988"
     }
   ],
-  "license": "UNLICENSED",
+  "license": "GPL-3.0",
   "frameworks": "arduino",
   "platforms": ["atmelavr", "espressif32"],
   "headers": "rover_transport.h",
