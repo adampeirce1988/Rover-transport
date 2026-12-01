@@ -10,6 +10,11 @@
     }
   ],
   "license": "GPL-3.0",
+  "homepage": "https://cursor.com/codebase/adam-peirce/rover-transport",
+  "repository": {
+    "type": "git",
+    "url": "https://cursor.com/codebase/adam-peirce/rover-transport"
+  },
   "frameworks": "arduino",
   "platforms": ["atmelavr", "espressif32"],
   "headers": "rover_transport.h",

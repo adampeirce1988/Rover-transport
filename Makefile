@@ -21,6 +21,13 @@ test: build/test_transport build/test_pin_override
 	else \
 	  echo "GPIO6-11 override rejected at compile time"; \
 	fi
+	@if $(CXX) $(CXXFLAGS) -DESP32 -DROVER_TRANSPORT_RX_PIN=26 -DROVER_TRANSPORT_TX_PIN=34 -c -o /tmp/rover_input_only_tx.o test/test_pin_override.cpp; then \
+	  echo "GPIO34 was accepted as TX"; exit 1; \
+	else \
+	  echo "input-only GPIO34-39 rejected as TX at compile time"; \
+	fi
+	@$(CXX) $(CXXFLAGS) -DESP32 -DROVER_TRANSPORT_RX_PIN=34 -DROVER_TRANSPORT_TX_PIN=27 -c -o /tmp/rover_input_only_rx.o test/test_pin_override.cpp
+	@echo "input-only GPIO34 accepted as RX"
 
 firmware:
 	$(PIO) run -d examples/mega2560_link

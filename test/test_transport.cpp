@@ -509,6 +509,15 @@ void testEsp32PinDefaultsAndOverride() {
   EXPECT(!rover::esp32LinkPinsAllowed(9, 10));
   EXPECT(!rover::esp32LinkPinsAllowed(26, 11));
   EXPECT(!rover::esp32LinkPinsAllowed(-1, 27));
+  EXPECT(rover::esp32PinAllowed(34));
+  EXPECT(rover::esp32PinAllowed(39));
+  EXPECT(rover::esp32LinkPinsAllowed(34, 27));
+  EXPECT(rover::esp32LinkPinsAllowed(39, 26));
+  EXPECT(!rover::esp32TxPinAllowed(34));
+  EXPECT(!rover::esp32TxPinAllowed(39));
+  EXPECT(!rover::esp32LinkPinsAllowed(26, 34));
+  EXPECT(!rover::esp32LinkPinsAllowed(26, 39));
+  EXPECT(rover::esp32TxPinAllowed(33));
 }
 
 void testNullPayloadRejected() {
