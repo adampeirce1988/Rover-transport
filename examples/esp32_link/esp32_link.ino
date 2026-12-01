@@ -1,18 +1,14 @@
 // ESP32 side of the rover link.
 //
-// tracked_rover opens the link with Serial1.begin(baud) and no pin arguments.
-// On ESP32 that is UART1, and the pins come from the Arduino core, not from
-// this sketch. Core 4.0.0 (PlatformIO espressif32 9.0.0) defaults UART1 to
-// GPIO26 RX and GPIO27 TX, and calls those defaults arbitrary. Older 2.x
-// cores used GPIO9/GPIO10, which are flash pins on WROOM modules.
-// Pass -DROVER_LINK_RX_PIN and -DROVER_LINK_TX_PIN to choose the wired pins.
+// Serial1 defaults to GPIO26 RX and GPIO27 TX (ROVER_TRANSPORT_RX_PIN /
+// ROVER_TRANSPORT_TX_PIN). Override with those build flags, or call
+// rover_transport_begin(Serial1, baud, rx, tx). GPIO6-11 are rejected.
+// There is no pin override on the Mega; Serial1 is TX1=18, RX1=19.
 //
 // Wiring to the Mega 2560 (cross TX and RX, share ground):
-//   ESP32 Serial1 TX  ->  Mega RX1 pin 19, through a level shifter
-//   ESP32 Serial1 RX  <-  Mega TX1 pin 18, through a divider or shifter
-//   ESP32 GND         --  Mega GND
-//
-// Mega TX is 5 V. Do not land it on an ESP32 pin directly.
+//   Mega TX1 pin 18 -- resistor divider --> ESP32 GPIO26 (RX)
+//   Mega RX1 pin 19 <------------------- ESP32 GPIO27 (TX, 3.3 V, direct)
+//   Mega GND        --------------------- ESP32 GND
 //
 // USB Serial is the debug console. Serial1 is the inter-board link, matching
 // COMS_PORT in tracked_rover. Demo type 0xF3 is MSG_TEST_VALID.
@@ -25,13 +21,6 @@ static const uint32_t kLinkBaud = 115200;
 static const uint8_t kDemoType = 0xF3;
 static const uint32_t kSendPeriodMs = 500;
 static const uint32_t kIdleReportMs = 2000;
-
-#ifndef ROVER_LINK_RX_PIN
-#define ROVER_LINK_RX_PIN -1
-#endif
-#ifndef ROVER_LINK_TX_PIN
-#define ROVER_LINK_TX_PIN -1
-#endif
 
 static uint32_t linkMicros() { return static_cast<uint32_t>(micros()); }
 
@@ -63,16 +52,15 @@ static void printFrame(const rover::Frame& frame) {
 
 void setup() {
   Serial.begin(kDebugBaud);
-#if ROVER_LINK_RX_PIN >= 0 && ROVER_LINK_TX_PIN >= 0
-  Serial1.begin(kLinkBaud, SERIAL_8N1, ROVER_LINK_RX_PIN, ROVER_LINK_TX_PIN);
-  Serial.print("ESP32 link on Serial1 pins RX ");
-  Serial.print(ROVER_LINK_RX_PIN);
+  if (!rover_transport_begin(Serial1, kLinkBaud)) {
+    Serial.println("ESP32 link pins rejected");
+    return;
+  }
+  Serial.print("ESP32 link on Serial1 RX ");
+  Serial.print(ROVER_TRANSPORT_RX_PIN);
   Serial.print(" TX ");
-  Serial.println(ROVER_LINK_TX_PIN);
-#else
-  Serial1.begin(kLinkBaud);
-  Serial.println("ESP32 link on Serial1 default UART1 pins at 115200");
-#endif
+  Serial.print(ROVER_TRANSPORT_TX_PIN);
+  Serial.println(" at 115200");
   g_last_send_ms = millis();
   g_last_idle_ms = g_last_send_ms;
 }

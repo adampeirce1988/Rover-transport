@@ -9,6 +9,7 @@
 #include "rover_transport_config.h"
 #include "rover_transport_link.h"
 #include "rover_transport_loopback.h"
+#include "rover_transport_pins.h"
 #include "rover_transport_port.h"
 #include "rover_transport_types.h"
 

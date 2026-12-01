@@ -22,6 +22,14 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio
       - name: Mega 2560 example
-        run: pio run -d examples/mega2560_link
+        run: |
+          set -o pipefail
+          pio run -d examples/mega2560_link | tee /tmp/mega-build.txt
+          echo "Mega flash/RAM:"
+          grep -E "RAM:|Flash:" /tmp/mega-build.txt
       - name: ESP32 example
-        run: pio run -d examples/esp32_link
+        run: |
+          set -o pipefail
+          pio run -d examples/esp32_link | tee /tmp/esp32-build.txt
+          echo "ESP32 flash/RAM:"
+          grep -E "RAM:|Flash:" /tmp/esp32-build.txt

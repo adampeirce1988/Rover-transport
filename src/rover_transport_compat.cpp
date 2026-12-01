@@ -30,8 +30,13 @@ bool transport_start(uint32_t baud_rate) {
   if (g_serial == 0) {
     return false;
   }
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  // Explicit pads. begin(baud) alone would follow the core's UART1 default.
+  return rover_transport_begin(*g_serial, baud_rate);
+#else
   g_serial->begin(baud_rate);
   return true;
+#endif
 }
 
 bool transport_set_fifo() {

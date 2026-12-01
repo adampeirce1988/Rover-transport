@@ -1,13 +1,13 @@
 // Mega 2560 side of the rover link.
 //
 // Wiring to the ESP32 (cross TX and RX, share ground):
-//   Mega TX1 pin 18  ->  ESP32 Serial1 RX
-//   Mega RX1 pin 19  <-  ESP32 Serial1 TX
-//   Mega GND         --  ESP32 GND
+//   Mega TX1 pin 18 -- resistor divider --> ESP32 GPIO26 (RX)
+//   Mega RX1 pin 19 <------------------- ESP32 GPIO27 (TX, 3.3 V, direct)
+//   Mega GND        --------------------- ESP32 GND
 //
-// Mega Serial1 is 5 V. ESP32 UART pins are 3.3 V and are not 5 V tolerant.
-// Do not connect Mega TX1 straight to an ESP32 RX pin. Use a divider or a
-// level shifter. The firmware in the existing repos does not include one.
+// Mega TX1 is 5 V. GPIO26 is not 5 V tolerant, so that direction uses a
+// resistor divider. Mega RX1 reading the ESP32's 3.3 V TX is generally fine.
+// Serial1 pins on this board are fixed. There is no RX/TX override here.
 //
 // Debug stays on Serial (pins 0/1). The controller plotter uses 250000 there.
 // The link stays on Serial1 at 115200, which is COMS_PORT in tracked_rover

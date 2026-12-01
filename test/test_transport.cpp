@@ -102,6 +102,12 @@ void expectWire(const rover::Frame& frame, const uint8_t* expected, uint8_t leng
   EXPECT(decoded.CRC == wire.bytes[wire.length - 1]);
 }
 
+// Reference frames from the serial-monitor log committed as the file `test`
+// (not a test/ directory) at the root of adampeirce1988/tracked_rover.
+// Branch main, commit 99be3349e7c7fb0b4143e90a674359c7a82ec080
+// (2026-08-17, same SHA as built-in-trasmission-self-test). Lines 1-5.
+// The log prints hex without leading zeros, so "1" is 0x01 and "0" is 0x00.
+// esp32-ota (0cf7f139) does not contain this file.
 void testKnownVectors() {
   const uint8_t ack_req[] = {0xFF, 0x01, 0x01, 0x01, 0x00, 0x68};
   const uint8_t ack_rsp[] = {0xFF, 0x01, 0x02, 0x01, 0x00, 0xD5};
@@ -350,6 +356,9 @@ void testSendRetryAndAck() {
   EXPECT(port.written.size() == after_ack);
 }
 
+// After TX_MAX_RETRIES resends the link reports failure, then a later
+// acknowledged send is allowed to retry. The old state machine left
+// pending.failed set, so the ack watchdog never armed again.
 void testRetryGivesUpThenNextSendCanRetry() {
   g_now_us = 100;
   MemoryPort port;
@@ -424,6 +433,82 @@ void testFaultChangesCrcByte() {
   EXPECT(link.updateTx() == rover::TX_RETURN_CODES::TX_ACK_TRANSMISSION_SUCCESS);
   EXPECT(rover::decodeFrame(port.written.data(), static_cast<uint8_t>(port.written.size()),
                             decoded) == rover::DECODE_OK);
+}
+
+class WideCountPort : public rover::IBytePort {
+ public:
+  int reported = 0;
+  int stored = -1;
+
+  void writeByte(uint8_t) {}
+
+  int available() { return reported; }
+
+  int readByte() {
+    if (stored < 0) {
+      return -1;
+    }
+    const int value = stored;
+    stored = -1;
+    if (reported > 0) {
+      reported--;
+    }
+    return value;
+  }
+};
+
+// available() == 256 must still deliver a byte. The old uart_available()
+// returned uint8_t, so 256 became 0 and the receiver waited forever.
+void testAvailableAbove255() {
+  WideCountPort port;
+  rover::TransportLink link(port, testMicros);
+  port.stored = 0xFF;
+  port.reported = 256;
+  EXPECT(link.updateRx() == rover::RX_RETURN_CODES::START_RECEIVED);
+
+  port.stored = 0x11;
+  port.reported = 300;
+  EXPECT(link.updateRx() == rover::RX_RETURN_CODES::TYPE_RECEIVED);
+
+  port.stored = 0x01;
+  port.reported = 255;
+  EXPECT(link.updateRx() == rover::RX_RETURN_CODES::ACK_REQUEST_RECEIVED);
+}
+
+// Fault DLC_OVER_MAX_CAPACITY stores 7 in the DLC field. Transmit must not
+// read payload[6], which is past the array (the CRC member, when packed).
+// That overread would emit 13 bytes. The clamped frame is 12.
+void testDlc7TransmitDoesNotOverread() {
+  MemoryPort port;
+  rover::TransportLink link(port, testMicros);
+  const uint8_t payload[] = {0xAB};
+  link.setTxFault(rover::TX_FAULT_MODE::DLC_OVER_MAX_CAPACITY, 0);
+  EXPECT(link.queueMessage(0x11, rover::TRANSPORT_ACK_TYPE::NORMAL_FRAME, 1, payload));
+  EXPECT(link.updateTx() == rover::TX_RETURN_CODES::TX_TRANSMISSION_SUCCESS);
+
+  rover::Frame before_fault = makeFrame(0x11, rover::TRANSPORT_ACK_TYPE::NORMAL_FRAME, 0x01, payload, 1);
+  const uint8_t crc = rover::crc8OfFrame(before_fault);
+
+  EXPECT(port.written.size() == 12);
+  EXPECT(port.written[0] == 0xFF);
+  EXPECT(port.written[1] == 0x11);
+  EXPECT(port.written[4] == 7);
+  EXPECT(port.written[5] == 0xAB);
+  EXPECT(port.written[6] == 0x00);
+  EXPECT(port.written[10] == 0x00);
+  EXPECT(port.written[11] == crc);
+}
+
+void testEsp32PinDefaultsAndOverride() {
+  EXPECT(ROVER_TRANSPORT_RX_PIN == 26);
+  EXPECT(ROVER_TRANSPORT_TX_PIN == 27);
+  EXPECT(rover::esp32LinkPinsAllowed(ROVER_TRANSPORT_RX_PIN, ROVER_TRANSPORT_TX_PIN));
+  EXPECT(rover::esp32LinkPinsAllowed(16, 17));
+  EXPECT(!rover::esp32PinAllowed(6));
+  EXPECT(!rover::esp32PinAllowed(11));
+  EXPECT(!rover::esp32LinkPinsAllowed(9, 10));
+  EXPECT(!rover::esp32LinkPinsAllowed(26, 11));
+  EXPECT(!rover::esp32LinkPinsAllowed(-1, 27));
 }
 
 void testNullPayloadRejected() {
@@ -527,6 +612,9 @@ int main() {
   testRetryGivesUpThenNextSendCanRetry();
   testPriorityAckBeforeNormal();
   testFaultChangesCrcByte();
+  testAvailableAbove255();
+  testDlc7TransmitDoesNotOverread();
+  testEsp32PinDefaultsAndOverride();
   testNullPayloadRejected();
   testTwoBoards();
   testLoopbackTiming();

@@ -1,5 +1,7 @@
 # RoverTransport
 
+Copyright (C) 2026 Adam Peirce. Licensed under the GNU GPL v3.0. See [LICENSE](LICENSE).
+
 One UART transport for both rover boards. The ESP32 firmware in [tracked_rover](https://github.com/adampeirce1988/tracked_rover) and the Arduino Mega 2560 firmware in [Rover_real_time_interface_controler](https://github.com/adampeirce1988/Rover_real_time_interface_controler) can link against this library instead of keeping a private copy of the framer.
 
 The bytes on the wire match the transport layer in `tracked_rover` `main` (the `esp32-ota` branch has the same transport sources). A frame encoded here decodes on the firmware that is already flashed, and the other way around.
@@ -41,7 +43,7 @@ The part that already forked inside `tracked_rover` is the board block in `lib/c
  5+DLC   CRC       1     CRC-8 over TYPE..payload, not over START
 ```
 
-CRC-8, polynomial `0x07`, initial value `0`, not reflected, xor-out `0`. The update is the same left-shift used in `transport_internal.cpp`. Captured frames from `tracked_rover/test` still check:
+CRC-8, polynomial `0x07`, initial value `0`, not reflected, xor-out `0`. The update is the same left-shift used in `transport_internal.cpp`. These four frames are reference vectors taken from the serial-monitor log committed as the file `test` (there is no `test/` directory) at the root of `tracked_rover` `main`, commit `99be3349e7c7fb0b4143e90a674359c7a82ec080` (2026-08-17, also the tip of `built-in-trasmission-self-test`). They are lines 1–5 of that log. The log prints hex without leading zeros, so `1` is `0x01`. `esp32-ota` (`0cf7f139`) does not contain the file.
 
 ```
 FF 01 01 01 00 68
@@ -66,7 +68,7 @@ ACK behaviour, same as the current state machine:
 - `ACK_REQUEST` is delivered to the application and a priority response is queued (`ACK = 2`, same `TYPE` and `ID`, `DLC = 0`).
 - `ACK_RESPONSE` is not delivered. A matching `TYPE` and `ID` clears the wait and runs the ack callback.
 - `NORMAL_FRAME` and `NACK` are delivered and do not arm a retry.
-- Priority order when the transmitter is idle: ack response, then retry, then the normal slot. There is one normal slot and one priority slot. `PENDING_ACK_QUEUE_SIZE` in `global_config.h` is unused; this library does not grow that into a queue.
+- Priority order when the transmitter is idle: ack response, then retry, then the normal slot. One normal slot, one priority slot, one pending ack. `PENDING_ACK_QUEUE_SIZE` is not part of this library.
 
 ## API
 
@@ -79,7 +81,13 @@ rover::ArduinoStreamPort port(Serial1);
 rover::TransportLink link(port, linkMicros);
 
 void setup() {
-  Serial1.begin(115200);
+#if defined(ESP32)
+  // Defaults GPIO26 RX / GPIO27 TX. Optional pads:
+  // rover_transport_begin(Serial1, 115200, 16, 17);
+  rover_transport_begin(Serial1, 115200);
+#else
+  Serial1.begin(115200);  // Mega TX1=18, RX1=19, not configurable
+#endif
   link.onAckValidated(update_last_valid_comms);  // optional
 }
 
@@ -94,7 +102,7 @@ void loop() {
 }
 ```
 
-`queueMessage` returns false when `DLC > 6` or when `DLC > 0` and `data` is null. The old function read through that null pointer. Passing `ACK_RESPONSE` still ignores the id and payload and answers the last received id.
+`queueMessage` returns false when `DLC > 6`, and when `DLC > 0` with a null `data` pointer. The old `pack_message` does not read a null pointer: if `data` is null it skips the copy (`transport_internal.cpp`) and still sends, with the payload left at the zeros written by `flush_struct`. Refusing that call is local to this library. A caller that passes a real buffer is unchanged. Passing `ACK_RESPONSE` still ignores the id and payload and answers the last received id.
 
 `encodeFrame` / `decodeFrame` / `crc8Update` are the pure codec. Host tests call them with no Arduino headers.
 
@@ -111,7 +119,7 @@ New, because the old code called into the rover by name:
 - `transport_bind_serial(Serial1)` if `COMS_PORT` is not visible at the include.
 - `transport_on_ack_validated(update_last_valid_comms)`.
 
-`transport_init` is `bool`. The old header said `bool` and the old `.cpp` was `void`. It returns false when no serial port is bound. It still programs the loopback byte time.
+`transport_init` is `bool`. The old header said `bool` and the old `.cpp` was `void`. It returns false when no serial port is bound, or when the ESP32 pins are rejected. On ESP32 it calls `rover_transport_begin` with `ROVER_TRANSPORT_RX_PIN` / `ROVER_TRANSPORT_TX_PIN`. On the Mega it calls `Serial1.begin(baud)` and ignores pin macros. It still programs the loopback byte time.
 
 ## How to include it
 
@@ -158,9 +166,18 @@ pio run -d examples/esp32_link
 
 `make firmware` expects `pio` at `~/.local/bin/pio`. Override with `make firmware PIO=/path/to/pio`.
 
-The Mega example talks on `Serial1` (TX1 pin 18, RX1 pin 19) at 115200 and prints on `Serial`. The ESP32 example talks on `Serial1`. With no `-DROVER_LINK_RX_PIN` / `-DROVER_LINK_TX_PIN` it calls `Serial1.begin(115200)`, which is what `tracked_rover` does today. Set those macros to pass pins through. On Arduino-ESP32 4.0.0 (the core used to compile the example) UART1 then comes up on GPIO26 RX and GPIO27 TX. Older 2.x cores used GPIO9 and GPIO10.
+The Mega example talks on `Serial1` (TX1 pin 18, RX1 pin 19) at 115200 and prints on `Serial`. Those pads are fixed in the chip. The ESP32 example calls `rover_transport_begin(Serial1, baud)`, which uses `ROVER_TRANSPORT_RX_PIN` / `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). Override either macro, or pass pads to `rover_transport_begin(port, baud, rx, tx)`. GPIO6–11 fail the build and make `rover_transport_begin` return false. `transport_start()` on ESP32 uses the same call, so `transport_init` does not follow a core UART1 default.
 
-GitHub Actions runs `make test` and both `pio run` invocations. See `.github/workflows/ci.yml`.
+`examples/esp32_link/platformio.ini` pins `platform = espressif32@9.0.0` (Arduino-ESP32 4.0.0). That pin is provisional: it is the version the size table below was built with, and the owner has not chosen a final platform. The Mega example pins `atmelavr@5.3.0` for the same reason.
+
+Measured with `pio run` on those pins (sketch plus Arduino core, not the library alone):
+
+| Environment | Toolchain | Flash | RAM |
+| --- | --- | --- | --- |
+| `megaatmega2560` | atmelavr 5.3.0, avr-gcc 7.3.0, Arduino AVR 5.4.0 | 6632 / 253952 bytes | 671 / 8192 bytes |
+| `esp32dev` | espressif32 9.0.0, Arduino-ESP32 4.0.0, xtensa-esp-elf 15.2.0 | 288053 / 1310720 bytes | 23360 / 327680 bytes |
+
+GitHub Actions runs `make test` and both `pio run` invocations, and prints the `RAM:` / `Flash:` lines. See `.github/workflows/ci.yml`.
 
 ## Behaviour kept on purpose, and small fixes
 
@@ -175,13 +192,29 @@ Changed, without changing a valid frame:
 - `getFrame` leaves the output alone when no frame is ready. `transport_get_frame` still copies and clears, as before.
 - Debug prints and `system.h` are not dependencies. Return codes are unchanged so `process_transport_rx_return_error` keeps working. A few enumerators (`INVALID_TYPE`, `ACK_RESPONSE_SENT`, `TX_PENDING_ACK`, `ACK_WDT_TIMEOUT`, `TX_BUFFER_OVERFLOW`) are still never returned; the old logger has cases for them.
 
+## Wiring
+
+```
+Mega pin 18 TX1  -- resistor divider -->  ESP32 GPIO26 (RX)
+Mega pin 19 RX1  <----------------------  ESP32 GPIO27 (TX, 3.3 V, direct)
+Mega GND         ------------------------  ESP32 GND
+```
+
+Mega TX1 is 5 V and GPIO26 is not 5 V tolerant, so that wire is a resistor divider. A 1 kΩ series resistor from the Mega pin and a 2 kΩ resistor from GPIO26 to ground is a typical divider (about 3.3 V from 5 V). Mega RX1 reading the ESP32's 3.3 V TX directly is generally fine. Share ground. If `ROVER_TRANSPORT_RX_PIN` / `ROVER_TRANSPORT_TX_PIN` change, the divider stays on the Mega TX side of whatever pad is the ESP32 RX.
+
+## Open decision
+
+The PlatformIO / Arduino-ESP32 version is still open. `espressif32@9.0.0` (Arduino-ESP32 4.0.0) stays pinned so a rebuild of this tree matches the size table, and it is not a final toolchain choice.
+
+Licence is GPL-3.0. UART1 defaults are GPIO26 RX and GPIO27 TX, overridable on the ESP32 only.
+
 ## Provenance
 
-Derived from `adampeirce1988/tracked_rover` `lib/transport_layer` and the transport section of `lib/config/global_config.h`. That repository has no license file. The controller repository is GPL-3.0 and does not contain this transport. Nothing in this tree is a claim about a license Adam has not chosen.
+Derived from `adampeirce1988/tracked_rover` `lib/transport_layer` and the transport section of `lib/config/global_config.h`. This library is GPL-3.0, which is the owner's choice for the shared module. The controller repository is also GPL-3.0 and does not contain this transport.
 
 ## Examples
 
 - [examples/esp32_link](examples/esp32_link/esp32_link.ino) sends a little-endian counter as type `0xF3` with an ack request, prints received frames, and reports CRC, DLC, and byte-timeout errors. Until the first frame it prints that it is waiting.
 - [examples/mega2560_link](examples/mega2560_link/mega2560_link.ino) is the same conversation on `Serial1`.
 
-Both sketches are the bench pair. Tie them together (with a level shifter) and each side prints the other's counter. An ack request is answered inside the library, so the sender's ack callback would fire once the response arrives. Unplug the wire and the sender retries three times.
+Both sketches are the bench pair. Tie them together with the divider above and each side prints the other's counter. An ack request is answered inside the library, so the sender's ack callback fires once the response arrives. Unplug the wire and the sender retries three times.

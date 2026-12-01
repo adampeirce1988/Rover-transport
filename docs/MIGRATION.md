@@ -76,7 +76,7 @@ The library owns these. Delete them from the project once every call site uses `
 - `ACK_WDT_TIMEOUT_US` (65000)
 - `TX_MAX_RETRIES` (3)
 - `DEFAULT_TRANSPORT` / `DEFAULT_TRANSPORT_STR`
-- `PENDING_ACK_QUEUE_SIZE` (unused; the link has one pending ack, not a queue of 2)
+- `PENDING_ACK_QUEUE_SIZE` (delete it; this library has one pending ack and does not implement that constant)
 - `MAX_SERIAL_BUFFER_SIZE` (the library picks 128 on ESP32 and 64 on the Mega)
 
 Keep `COMS_PORT`, `COMS_PORT_BAUD`, `DEBUG_PORT`, and the version strings. They are board setup, not the frame format. `TARGET_PLATFORM` is no longer required to compile the transport. The `MEGA2650` spelling can go away with that block.
@@ -89,11 +89,20 @@ Do not move `messages.h` into this library. Type ids are the protocol. The Mega 
 pio run -e esp32dev
 ```
 
-`transport_init` calls `HardwareSerial::begin(baud)` on `COMS_PORT`. That is the same `Serial1.begin(115200)` as `uart_begin` today, including no pin arguments. Which GPIOs that selects depends on the installed core. See the wiring section.
+On ESP32, `transport_init` / `transport_start` calls `rover_transport_begin(port, baud)`, which opens `COMS_PORT` on `ROVER_TRANSPORT_RX_PIN` and `ROVER_TRANSPORT_TX_PIN` (GPIO26 RX, GPIO27 TX). It does not call `begin(baud)` alone, so a core upgrade cannot move UART1 onto GPIO6–11. Change the pads with `build_flags` (`-DROVER_TRANSPORT_RX_PIN` / `-DROVER_TRANSPORT_TX_PIN`) when the compatibility `transport_init` path starts the port. A sketch that owns the port itself calls `rover_transport_begin(Serial1, baud, rx, tx)` and does not also call `transport_start`. That function returns false for a negative pin or for GPIO6–11 and does not call `begin`. The Mega has no pin arguments: `transport_start` calls `Serial1.begin(baud)` and the pads stay TX1=18, RX1=19.
 
 ## Rover_real_time_interface_controler (Mega 2560)
 
-This tree has nowhere to delete a transport. `src/main.cpp` reads the speed sensor on pin D2 (INT4) and plots on `Serial` at `debug_baud_rate` 250000. `com_port_baud_rate` is already 115200 and unused. `Serial1` (TX1 = pin 18, RX1 = pin 19) is free. The interrupt table in `speed_sensor.cpp` lists INT2 on D19 and INT3 on D18, but only INT4 is enabled. Enabling INT2 or INT3 later would take the UART pins.
+As of `a78e696` (15 November 2026) this firmware does not speak the link. `src/main.cpp` starts debug `Serial` at 250000 and runs the speed sensor and the plotter. `platformio.ini` sets `monitor_speed` to 115200, so the plotter baud and the monitor baud disagree. `com_port_baud_rate` is 115200 and unused. There is no `Serial1.begin`, no transport tick, no `messages.h`, and no command handlers.
+
+Still required before the Mega can use this library:
+
+1. **Serial1 init.** In `setup()`, call `Serial1.begin(com_port_baud_rate)` (115200). TX1 is pin 18 and RX1 is pin 19. Leave `Serial.begin(debug_baud_rate)` on the plotter. Do not pass RX/TX pins. `rover_transport_begin(port, baud, rx, tx)` is ESP32-only and is not declared here.
+2. **Transport tick.** At the top of `loop()`, call `updateRx()` then `updateTx()` (or `link.updateRx()` / `link.updateTx()`) every pass, before work that can block. One byte is consumed per `updateRx`. The Mega hardware UART buffer is 64 bytes.
+3. **`messages.h`.** Copy `tracked_rover/lib/protocol_layer/messages.h` into the Mega project, or into a later protocol library. Do not put that map in RoverTransport. `TYPE` stays an opaque byte in this library.
+4. **Command handlers.** Nothing on the Mega acts on a received `TYPE` yet. After `getFrame`, dispatch the types the Mega should execute (motor speed, emergency stop, and the rest of the copied map). Payload layout for `MSG_SET_MOTOR_SPEED` is still only a comment in `messages.h`: `int16_t` per motor. Both CPUs are little-endian. This library does not pack that struct.
+
+`src/main.cpp` reads the speed sensor on pin D2 (INT4). The interrupt table in `speed_sensor.cpp` lists INT2 on D19 and INT3 on D18, but only INT4 is enabled. Enabling INT2 or INT3 later would take the UART pins. Do not call the link from `ISR(INT4_vect)`.
 
 ### 1. Depend on the library
 
@@ -124,7 +133,7 @@ void loop() {
 
   rover::Frame frame;
   if (link.getFrame(frame)) {
-    // hand TYPE / payload to whatever replaces rx_message_task_dispatcher()
+    // command handler for frame.TYPE (needs messages.h; none exist yet)
   }
 
   process_speed_sensor_data();
@@ -143,11 +152,7 @@ The compatibility header works here too. There is no `COMS_PORT` macro unless yo
 
 The class API above is the better fit, because this firmware never had `transport_init`.
 
-### 3. Share message ids when handlers exist
-
-When the Mega starts executing commands, both sides need the same `TYPE` values. Copy `tracked_rover/lib/protocol_layer/messages.h` into the Mega project (or a later protocol library). Do not fold that map into RoverTransport. Payload layout for `MSG_SET_MOTOR_SPEED` is still only a comment in that header: `int16_t` per motor, and both CPUs are little-endian. Nothing in the current transport code packs that struct.
-
-### 4. Build
+### 3. Build
 
 ```sh
 pio run -e megaatmega2560
@@ -156,25 +161,25 @@ pio run -e megaatmega2560
 ## Wiring
 
 ```
-Mega pin 18 TX1  -- level shifter -->  ESP32 Serial1 RX
-Mega pin 19 RX1  <-- level shifter --  ESP32 Serial1 TX
-Mega GND         --------------------  ESP32 GND
+Mega pin 18 TX1  -- resistor divider -->  ESP32 GPIO26 (RX)
+Mega pin 19 RX1  <----------------------  ESP32 GPIO27 (TX, 3.3 V, direct)
+Mega GND         ------------------------  ESP32 GND
 ```
 
-Both ends are 115200 8N1. Mega TX is 5 V. ESP32 inputs are not 5 V tolerant. A resistor divider or a shifter belongs on Mega TX to ESP32 RX. ESP32 TX at 3.3 V is usually read as high by the Mega, but it is close to the Mega VIH. The current sources do not document a shifter because the ESP32 image boot-loops into the software FIFO and the Mega image does not open `Serial1` yet.
+Both ends are 115200 8N1. Mega TX1 is 5 V. GPIO26 is not 5 V tolerant, so Mega TX to ESP32 RX is a resistor divider. A typical divider is 1 kΩ from pin 18 to GPIO26 and 2 kΩ from GPIO26 to ground, which is about 3.3 V from 5 V. Mega RX1 reading ESP32 GPIO27 (3.3 V) directly is generally fine. Share ground.
 
-`tracked_rover` never passes pins to `Serial1.begin`. `DEBUG_PORT_RX_PIN` / `DEBUG_PORT_TX_PIN` (GPIO 16/17, or GPIO 3/1 on the `esp32-ota` branch) are not applied to `Serial1`.
+The configured ESP32 pads are `ROVER_TRANSPORT_RX_PIN` 26 and `ROVER_TRANSPORT_TX_PIN` 27. To move them, set the macros in `build_flags` or call `rover_transport_begin(Serial1, baud, rx, tx)` on the ESP32 only. GPIO6–11 are rejected. `DEBUG_PORT_RX_PIN` / `DEBUG_PORT_TX_PIN` in `tracked_rover` (GPIO 16/17 on `main`, GPIO 3/1 on `esp32-ota`) are not the link pins and are not read by this library. The Mega offers no pin override.
 
-The classic ESP32 variant in Arduino-ESP32 4.0.0 defines UART1 defaults in `HardwareSerial.h` as GPIO26 RX and GPIO27 TX, and the comment there says the defaults are arbitrary. Older 2.x cores used GPIO9 RX and GPIO10 TX, which are flash pins on WROOM. `tracked_rover/platformio.ini` does not pin `platform = espressif32@x`, so a rebuild can move the pins. `examples/esp32_link` can take `-DROVER_LINK_RX_PIN` and `-DROVER_LINK_TX_PIN` without changing the frame format. Use the pins the harness is actually wired to.
+`examples/esp32_link` pins `platform = espressif32@9.0.0` (Arduino-ESP32 4.0.0). That version is provisional. Older 2.x cores defaulted UART1 to GPIO9/GPIO10, which this library will not select.
 
 ## What you can check before flashing both
 
-`make test` in this repo replays four frames copied from `tracked_rover/test` and checks ack, retry, resync, and a two-port exchange. After one side is switched, the other side can stay on the old `lib/transport_layer` and still parse those frames.
+`make test` replays four reference frames from the file `test` at the root of `tracked_rover` `main` commit `99be3349e7c7fb0b4143e90a674359c7a82ec080` (lines 1–5; not a `test/` directory, and not present on `esp32-ota`). It also checks ack, retry after an exhausted resend, `available()` above 255, a DLC of 7 on transmit, and a two-port exchange. After one side is switched, the other side can stay on the old `lib/transport_layer` and still parse those frames.
 
-## Open points
+## Open point
 
-- ESP32 `Serial1` pins are not in the rover source. Core 4.0.0 would bring UART1 up on GPIO26/GPIO27. Do not guess them from `DEBUG_PORT_RX_PIN`.
+The PlatformIO / Arduino-ESP32 version is not chosen. This tree pins `espressif32@9.0.0` (Arduino-ESP32 4.0.0) so the measured build can be repeated. Licence is GPL-3.0. ESP32 UART1 defaults are GPIO26 RX and GPIO27 TX.
+
 - `user_enable_simulation()` in the ESP32 boot state hides the UART. Remove it when the harness is the thing under test.
-- `tracked_rover` publishes no license. Agree one before this library is pushed to a public remote other than a private mirror.
 - The UNO env in `tracked_rover/platformio.ini` is not served by this library.
 - `transport_get_frame` still copies the RX struct when the application forgot to check `frame_available()`. New code should use `TransportLink::getFrame`, which returns false instead.
