@@ -1,0 +1,229 @@
+// RoverLink — one UART link between an ESP32 and an Arduino Mega 2560.
+// Copyright (C) 2026 Adam Peirce. GPL-3.0. See LICENSE.
+//
+// This file and RoverLink.cpp are the whole library. They need only
+// Arduino.h. The port is a HardwareSerial, which is Arduino's UART Stream.
+//
+// Quick start (same sketch shape on both boards):
+//
+//   RoverLink rover(Serial1);
+//
+//   void setup() {
+//     Serial.begin(115200);   // USB / debug console
+//     rover.begin();          // Serial1 at 250000 baud
+//   }
+//
+//   void loop() {
+//     rover.update();         // read the UART, send, retry, answer acks
+//     RoverFrame frame;
+//     if (rover.read(frame)) {
+//       // frame.type, frame.data[0 .. frame.length)
+//     }
+//     rover.send(0xF3, payload, 2);  // when you have something to say
+//   }
+//
+// Call the object whatever you like. On the ESP32, do not name it link:
+// that core already has a function called link(), and the sketch will not
+// compile.
+//
+// Call update() on every pass through loop(). Bytes wait in the UART buffer
+// until you do. The Mega buffer is 64 bytes, which is only a few milliseconds
+// at 250000 baud, so avoid long delays between updates.
+//
+// Wire frame (every field is one byte, written one at a time):
+//
+//   0xFF | TYPE | ACK | ID | LENGTH | DATA (0..6 bytes) | CRC-8
+//
+// ACK is 0 normal, 1 "please confirm", 2 "I got it", 3 NACK.
+// CRC-8 covers TYPE through DATA (not the leading 0xFF). Polynomial 0x07,
+// start value 0. A DATA byte may itself be 0xFF; LENGTH says where the
+// frame ends. These are the same bytes the rover firmware already uses.
+
+#ifndef ROVER_LINK_H
+#define ROVER_LINK_H
+
+#include <Arduino.h>
+
+// Payload cannot be longer than this. Split bigger messages yourself.
+static const uint8_t ROVER_MAX_DATA = 6;
+
+// First byte of every frame.
+static const uint8_t ROVER_START = 0xFF;
+
+// Values of the ACK byte on the wire.
+enum RoverAck : uint8_t {
+  ROVER_ACK_NORMAL = 0,    // no confirmation asked for
+  ROVER_ACK_REQUEST = 1,   // please send an ack
+  ROVER_ACK_RESPONSE = 2,  // the confirmation; the library sends this for you
+  ROVER_ACK_NACK = 3       // the other side refused the frame
+};
+
+// Why update() dropped something, or why a confirmed send gave up.
+enum RoverLinkError : uint8_t {
+  ROVER_OK = 0,
+  ROVER_ERR_CRC,      // checksum did not match; frame dropped
+  ROVER_ERR_GAP,      // too long between bytes; frame dropped
+  ROVER_ERR_LENGTH,   // length byte was over 6; frame dropped
+  ROVER_ERR_ACK,      // ack byte was not 0, 1, 2, or 3; frame dropped
+  ROVER_ERR_NO_ACK    // retries ran out waiting for a confirmation
+};
+
+// One received or sent message. crc is the byte from the wire (already
+// checked on receive). Bytes past data[length] are zero.
+struct RoverFrame {
+  uint8_t type;
+  uint8_t ack;
+  uint8_t id;
+  uint8_t length;
+  uint8_t data[ROVER_MAX_DATA];
+  uint8_t crc;
+};
+
+// Every setting lives here. A sketch that is happy with the defaults never
+// has to fill one in: rover.begin() uses these values.
+//
+//   RoverLinkConfig cfg;       // starts as the defaults below
+//   cfg.baud = 115200;         // older rover firmware used 115200
+//   rover.begin(cfg);
+//
+// On the Mega, rxPin and txPin are saved but not used. Serial1 is fixed
+// at TX pin 18 and RX pin 19. On the ESP32 they choose the UART1 pads.
+struct RoverLinkConfig {
+  uint32_t baud = 250000;  // both boards must match
+  int rxPin = 26;          // ESP32 RX. Mega ignores this.
+  int txPin = 27;          // ESP32 TX. Mega ignores this.
+  uint8_t retries = 3;     // extra sends after the first if no ack arrives
+  uint16_t retryMs = 65;   // wait this long for an ack before sending again
+  uint16_t byteGapMs = 35; // drop a partial frame if the next byte is later
+};
+
+// ESP32 pads wired to the flash chip. Never use these as RX or TX.
+constexpr bool roverEsp32PinOk(int pin) {
+  return pin >= 0 && !(pin >= 6 && pin <= 11);
+}
+
+// GPIO34-39 can listen (legal RX) but cannot drive a pin (illegal TX).
+constexpr bool roverEsp32TxOk(int pin) {
+  return roverEsp32PinOk(pin) && !(pin >= 34 && pin <= 39);
+}
+
+constexpr bool roverEsp32PinsOk(int rxPin, int txPin) {
+  return roverEsp32PinOk(rxPin) && roverEsp32TxOk(txPin);
+}
+
+// The defaults above have to stay on legal ESP32 pads.
+static_assert(roverEsp32PinsOk(26, 27), "Default ESP32 pins GPIO26/GPIO27 must stay legal");
+
+// One link on one UART.
+//
+//   RoverLink rover(Serial1);   // not "link" — that name clashes on the ESP32
+//   rover.begin();
+//   rover.send(type, data, length);
+//   rover.update();              // inside loop()
+//   if (rover.available()) { rover.read(frame); }
+class RoverLink {
+ public:
+  explicit RoverLink(HardwareSerial& port);
+
+  // Open the UART. Uses the config already stored (the defaults, unless a
+  // setter changed them). On ESP32, returns false and leaves the UART
+  // untouched when a pin is negative, in GPIO6-11, or TX is GPIO34-39.
+  // On the Mega, pins are ignored and this opens Serial1 at config.baud.
+  bool begin();
+  bool begin(const RoverLinkConfig& config);
+
+  // Change one setting. Baud and pins take effect immediately if begin()
+  // has already succeeded; otherwise they wait for begin(). setPins()
+  // returns false for a pin the ESP32 cannot use, and does not change the
+  // running UART in that case. The Mega cannot remap Serial1, so a legal
+  // setPins() is only stored.
+  void setBaud(uint32_t baud);
+  bool setPins(int rxPin, int txPin);
+  void setRetries(uint8_t retries, uint16_t retryMs);
+  void setByteGap(uint16_t byteGapMs);
+
+  const RoverLinkConfig& config() const { return config_; }
+
+  // Queue one message. length 0 may pass a null data pointer.
+  // Returns false if length is over 6, data is null while length > 0,
+  // ack is not one of the four RoverAck values, or a message is already
+  // waiting to go out (call update() so it can send, then try again).
+  //
+  // ack defaults to ROVER_ACK_NORMAL. Pass ROVER_ACK_REQUEST to ask the
+  // other board to confirm; this link then retries on its own.
+  // ROVER_ACK_RESPONSE is answered automatically when a request arrives,
+  // so sketches do not need to send it. Passing it queues that answer
+  // for the last received id and ignores data.
+  //
+  // Each accepted send gets the next id, starting at 1.
+  bool send(uint8_t type, const uint8_t* data = nullptr, uint8_t length = 0,
+            uint8_t ack = ROVER_ACK_NORMAL);
+
+  // Runs when the other board confirms a ROVER_ACK_REQUEST.
+  // Keep it short, and do not call update() from it.
+  void onAck(void (*callback)());
+
+  // Call from loop(). Reads whatever the UART has buffered, writes at most
+  // one outgoing frame (an ack reply, then a retry, then your message),
+  // and returns the latest problem seen on this call.
+  RoverLinkError update();
+
+  // One finished frame is held until read(). update() leaves any further
+  // bytes in the UART until you read(), so the next frame cannot overwrite
+  // this one. Ack replies (ACK = 2) are not reported here; they complete a
+  // send and run onAck instead.
+  bool available() const { return frameReady_; }
+  bool read(RoverFrame& frame);
+
+ private:
+  // Bytes of a frame, after the leading 0xFF.
+  enum RxState : uint8_t {
+    RX_WAIT_START = 0,
+    RX_TYPE,
+    RX_ACK,
+    RX_ID,
+    RX_LEN,
+    RX_DATA,
+    RX_CRC
+  };
+
+  void openUart();
+  void queueResponse(uint8_t type, uint8_t id);
+  void writeFrame(const RoverFrame& frame);
+  void readIncoming(RoverLinkError& err);
+  void takeByte(uint8_t byte, RoverLinkError& err);
+  void runTransmitter(RoverLinkError& err);
+  bool gapExpired() const;
+  uint32_t nowUs() const;
+
+  HardwareSerial& port_;
+  RoverLinkConfig config_;
+  void (*ackCallback_)();
+
+  RoverFrame partial_;
+  RoverFrame received_;
+  RoverFrame outgoing_;
+  RoverFrame priority_;
+  RoverFrame pending_;
+
+  RxState rxState_;
+  uint8_t payloadPos_;
+  uint8_t runningCrc_;
+  uint8_t nextId_;
+  uint8_t retryCount_;
+  uint8_t lastRxId_;
+  uint8_t ackType_;
+  uint8_t ackId_;
+
+  uint32_t lastByteUs_;
+  uint32_t ackStartUs_;
+
+  bool started_;
+  bool frameReady_;
+  bool outgoingWaiting_;
+  bool priorityWaiting_;
+  bool ackWaiting_;
+  bool ackSeen_;
+};
+
+#endif

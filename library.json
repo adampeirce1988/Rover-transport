@@ -1,7 +1,7 @@
 {
   "name": "RoverTransport",
-  "version": "1.0.0",
-  "description": "Shared UART transport for the ESP32 and Arduino Mega 2560 rover boards. Wire format matches tracked_rover.",
+  "version": "2.0.0",
+  "description": "Simple UART link for an ESP32 and an Arduino Mega 2560. One RoverLink object. The bytes on the wire match the existing rover firmware.",
   "keywords": "rover,uart,transport,crc,mega,esp32",
   "authors": [
     {
@@ -17,7 +17,7 @@
   },
   "frameworks": "arduino",
   "platforms": ["atmelavr", "espressif32"],
-  "headers": "rover_transport.h",
+  "headers": "RoverLink.h",
   "build": {
     "srcDir": "src"
   }

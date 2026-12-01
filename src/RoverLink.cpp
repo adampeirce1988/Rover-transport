@@ -1,0 +1,369 @@
+// RoverLink — framing, checksum, ack, and retry on one UART.
+// Copyright (C) 2026 Adam Peirce. GPL-3.0. See LICENSE.
+//
+// The public calls are documented in RoverLink.h. This file is the
+// byte state machine those calls share.
+
+#include "RoverLink.h"
+
+namespace {
+
+// CRC-8, polynomial 0x07, initial value 0, not reflected, xor-out 0.
+// Same routine the rover firmware uses. The leading 0xFF is not included.
+uint8_t crc8(uint8_t crc, uint8_t data) {
+  crc = static_cast<uint8_t>(crc ^ data);
+  for (uint8_t bit = 0; bit < 8; bit++) {
+    if ((crc & 0x80) != 0) {
+      crc = static_cast<uint8_t>((crc << 1) ^ 0x07);
+    } else {
+      crc = static_cast<uint8_t>(crc << 1);
+    }
+  }
+  return crc;
+}
+
+uint8_t crcOf(const RoverFrame& frame) {
+  uint8_t crc = 0;
+  crc = crc8(crc, frame.type);
+  crc = crc8(crc, frame.ack);
+  crc = crc8(crc, frame.id);
+  crc = crc8(crc, frame.length);
+  uint8_t count = frame.length;
+  if (count > ROVER_MAX_DATA) {
+    count = ROVER_MAX_DATA;
+  }
+  for (uint8_t i = 0; i < count; i++) {
+    crc = crc8(crc, frame.data[i]);
+  }
+  return crc;
+}
+
+void clearFrame(RoverFrame& frame) {
+  frame.type = 0;
+  frame.ack = 0;
+  frame.id = 0;
+  frame.length = 0;
+  for (uint8_t i = 0; i < ROVER_MAX_DATA; i++) {
+    frame.data[i] = 0;
+  }
+  frame.crc = 0;
+}
+
+}  // namespace
+
+RoverLink::RoverLink(HardwareSerial& port)
+    : port_(port),
+      config_(),
+      ackCallback_(nullptr),
+      partial_(),
+      received_(),
+      outgoing_(),
+      priority_(),
+      pending_(),
+      rxState_(RX_WAIT_START),
+      payloadPos_(0),
+      runningCrc_(0),
+      nextId_(1),
+      retryCount_(0),
+      lastRxId_(0),
+      ackType_(0),
+      ackId_(0),
+      lastByteUs_(0),
+      ackStartUs_(0),
+      started_(false),
+      frameReady_(false),
+      outgoingWaiting_(false),
+      priorityWaiting_(false),
+      ackWaiting_(false),
+      ackSeen_(false) {}
+
+bool RoverLink::begin() { return begin(config_); }
+
+bool RoverLink::begin(const RoverLinkConfig& config) {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  // Refuse before touching the UART, so a bad pin cannot be pointed at flash.
+  if (!roverEsp32PinsOk(config.rxPin, config.txPin)) {
+    return false;
+  }
+#endif
+  // On the Mega, rxPin and txPin are ignored. Serial1 stays on pins 18 and 19.
+  config_ = config;
+  openUart();
+  started_ = true;
+  return true;
+}
+
+void RoverLink::setBaud(uint32_t baud) {
+  config_.baud = baud;
+  if (started_) {
+    openUart();
+  }
+}
+
+bool RoverLink::setPins(int rxPin, int txPin) {
+  if (!roverEsp32PinsOk(rxPin, txPin)) {
+    return false;
+  }
+  config_.rxPin = rxPin;
+  config_.txPin = txPin;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  if (started_) {
+    openUart();
+  }
+#endif
+  return true;
+}
+
+void RoverLink::setRetries(uint8_t retries, uint16_t retryMs) {
+  config_.retries = retries;
+  config_.retryMs = retryMs;
+}
+
+void RoverLink::setByteGap(uint16_t byteGapMs) { config_.byteGapMs = byteGapMs; }
+
+void RoverLink::onAck(void (*callback)()) { ackCallback_ = callback; }
+
+void RoverLink::openUart() {
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+  port_.begin(config_.baud, SERIAL_8N1, config_.rxPin, config_.txPin);
+#else
+  port_.begin(config_.baud);
+#endif
+}
+
+bool RoverLink::send(uint8_t type, const uint8_t* data, uint8_t length, uint8_t ack) {
+  // The library already answers requests. This path is only for a sketch
+  // that wants to send that answer itself.
+  if (ack == ROVER_ACK_RESPONSE) {
+    queueResponse(type, lastRxId_);
+    return true;
+  }
+  if (ack > ROVER_ACK_NACK) {
+    return false;
+  }
+  if (length > ROVER_MAX_DATA || (length > 0 && data == nullptr)) {
+    return false;
+  }
+  if (outgoingWaiting_) {
+    return false;
+  }
+
+  clearFrame(outgoing_);
+  outgoing_.type = type;
+  outgoing_.ack = ack;
+  outgoing_.id = nextId_;
+  outgoing_.length = length;
+  for (uint8_t i = 0; i < length; i++) {
+    outgoing_.data[i] = data[i];
+  }
+  outgoing_.crc = crcOf(outgoing_);
+  nextId_++;
+  outgoingWaiting_ = true;
+  return true;
+}
+
+void RoverLink::queueResponse(uint8_t type, uint8_t id) {
+  clearFrame(priority_);
+  priority_.type = type;
+  priority_.ack = ROVER_ACK_RESPONSE;
+  priority_.id = id;
+  priority_.length = 0;
+  priority_.crc = crcOf(priority_);
+  priorityWaiting_ = true;
+}
+
+void RoverLink::writeFrame(const RoverFrame& frame) {
+  // Never walk past data[] if a length ever got corrupted.
+  uint8_t count = frame.length;
+  if (count > ROVER_MAX_DATA) {
+    count = ROVER_MAX_DATA;
+  }
+  port_.write(ROVER_START);
+  port_.write(frame.type);
+  port_.write(frame.ack);
+  port_.write(frame.id);
+  port_.write(frame.length);
+  for (uint8_t i = 0; i < count; i++) {
+    port_.write(frame.data[i]);
+  }
+  port_.write(frame.crc);
+}
+
+uint32_t RoverLink::nowUs() const { return micros(); }
+
+bool RoverLink::gapExpired() const {
+  // Unsigned subtraction still works when micros() wraps back to 0.
+  const uint32_t limit = static_cast<uint32_t>(config_.byteGapMs) * 1000UL;
+  return (nowUs() - lastByteUs_) > limit;
+}
+
+bool RoverLink::read(RoverFrame& frame) {
+  if (!frameReady_) {
+    return false;
+  }
+  frame = received_;
+  frameReady_ = false;
+  return true;
+}
+
+RoverLinkError RoverLink::update() {
+  if (!started_) {
+    return ROVER_OK;
+  }
+  RoverLinkError err = ROVER_OK;
+  readIncoming(err);
+  runTransmitter(err);
+  return err;
+}
+
+void RoverLink::readIncoming(RoverLinkError& err) {
+  // A partial frame dies when the next byte is too late. Check before
+  // reading, so the late byte can still start a fresh frame.
+  if (rxState_ != RX_WAIT_START && gapExpired()) {
+    err = ROVER_ERR_GAP;
+    rxState_ = RX_WAIT_START;
+  }
+
+  // Drain what the UART has already buffered. Those bytes arrived together,
+  // so the 35 ms gap does not apply between them. Stop after one message
+  // the sketch can read, and stop after 256 bytes so a stuck available()
+  // cannot spin forever (256 is the ESP32 UART buffer).
+  for (int n = 0; n < 256; n++) {
+    if (frameReady_) {
+      break;
+    }
+    if (port_.available() <= 0) {
+      break;
+    }
+    const int value = port_.read();
+    if (value < 0) {
+      break;
+    }
+    lastByteUs_ = nowUs();
+    takeByte(static_cast<uint8_t>(value), err);
+  }
+}
+
+void RoverLink::takeByte(uint8_t byte, RoverLinkError& err) {
+  switch (rxState_) {
+    case RX_WAIT_START:
+      if (byte == ROVER_START) {
+        clearFrame(partial_);
+        runningCrc_ = 0;
+        payloadPos_ = 0;
+        rxState_ = RX_TYPE;
+      }
+      break;
+
+    case RX_TYPE:
+      partial_.type = byte;
+      runningCrc_ = crc8(runningCrc_, byte);
+      rxState_ = RX_ACK;
+      break;
+
+    case RX_ACK:
+      partial_.ack = byte;
+      runningCrc_ = crc8(runningCrc_, byte);
+      if (byte > ROVER_ACK_NACK) {
+        err = ROVER_ERR_ACK;
+        rxState_ = RX_WAIT_START;
+      } else {
+        rxState_ = RX_ID;
+      }
+      break;
+
+    case RX_ID:
+      partial_.id = byte;
+      runningCrc_ = crc8(runningCrc_, byte);
+      rxState_ = RX_LEN;
+      break;
+
+    case RX_LEN:
+      if (byte > ROVER_MAX_DATA) {
+        err = ROVER_ERR_LENGTH;
+        rxState_ = RX_WAIT_START;
+      } else {
+        partial_.length = byte;
+        runningCrc_ = crc8(runningCrc_, byte);
+        payloadPos_ = 0;
+        rxState_ = (byte == 0) ? RX_CRC : RX_DATA;
+      }
+      break;
+
+    case RX_DATA:
+      partial_.data[payloadPos_] = byte;
+      runningCrc_ = crc8(runningCrc_, byte);
+      payloadPos_++;
+      if (payloadPos_ >= partial_.length) {
+        rxState_ = RX_CRC;
+      }
+      break;
+
+    case RX_CRC:
+      partial_.crc = byte;
+      if (byte != runningCrc_) {
+        err = ROVER_ERR_CRC;
+        rxState_ = RX_WAIT_START;
+        break;
+      }
+      lastRxId_ = partial_.id;
+      if (partial_.ack == ROVER_ACK_RESPONSE) {
+        // A confirmation is not a message for the sketch. It closes a send.
+        ackSeen_ = true;
+        ackType_ = partial_.type;
+        ackId_ = partial_.id;
+      } else {
+        received_ = partial_;
+        frameReady_ = true;
+        if (partial_.ack == ROVER_ACK_REQUEST) {
+          // Reply first, ahead of anything the sketch queued.
+          queueResponse(partial_.type, partial_.id);
+        }
+      }
+      rxState_ = RX_WAIT_START;
+      break;
+  }
+}
+
+void RoverLink::runTransmitter(RoverLinkError& err) {
+  // Accept a confirmation before starting another send, so it applies to
+  // the frame already on the wire and not to one we are about to write.
+  if (ackSeen_) {
+    const bool match = ackWaiting_ && pending_.type == ackType_ && pending_.id == ackId_;
+    ackSeen_ = false;
+    if (match) {
+      ackWaiting_ = false;
+      if (ackCallback_ != nullptr) {
+        ackCallback_();
+      }
+    }
+  }
+
+  const uint32_t retryLimit = static_cast<uint32_t>(config_.retryMs) * 1000UL;
+  const bool retryDue = ackWaiting_ && (nowUs() - ackStartUs_) > retryLimit;
+
+  // One frame per update(), in this order: reply to a request, resend
+  // something that was not confirmed, then the message the sketch queued.
+  if (priorityWaiting_) {
+    writeFrame(priority_);
+    priorityWaiting_ = false;
+  } else if (retryDue) {
+    if (retryCount_ < config_.retries) {
+      writeFrame(pending_);
+      retryCount_++;
+      ackStartUs_ = nowUs();
+    } else {
+      ackWaiting_ = false;
+      err = ROVER_ERR_NO_ACK;
+    }
+  } else if (outgoingWaiting_) {
+    writeFrame(outgoing_);
+    outgoingWaiting_ = false;
+    if (outgoing_.ack == ROVER_ACK_REQUEST) {
+      pending_ = outgoing_;
+      ackWaiting_ = true;
+      retryCount_ = 0;
+      ackStartUs_ = nowUs();
+    }
+  }
+}
