@@ -19,4 +19,4 @@ cfg.baud = 115200;
 rover.begin(cfg);
 ```
 
-The software loopback is not in this version. Transmit fault injection is still there, as `rover.setFaults()`. The mode numbers match the old `TX_FAULT_MODE`. See the README.
+Transmit fault injection is `rover.setFaults()`. The mode numbers match the old `TX_FAULT_MODE`. The software FIFO is `RoverFifo`: one byte per `update()` after the 8N1 byte time, 128 deep on the ESP32 and 64 on the Mega. `RoverLink rover(fifo)` uses it instead of a UART. See the README.

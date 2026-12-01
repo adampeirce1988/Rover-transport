@@ -903,6 +903,172 @@ void testFaultedFrameIsWhatGetsRetried() {
   EXPECT(memcmp(serial.written.data(), serial.written.data() + 6, 6) == 0);
 }
 
+void testFifoTimingAndDepth() {
+  g_test_micros = 0;
+  RoverFifo fifo;
+  EXPECT(fifo.capacity() == 64);
+  fifo.begin(115200);
+  EXPECT(fifo.byteTimeUs() == 86);
+  fifo.write(0x10);
+  fifo.write(0x20);
+  fifo.write(0x30);
+  fifo.update();
+  EXPECT(fifo.available() == 0);
+
+  g_test_micros = 1000000;
+  fifo.update();
+  EXPECT(fifo.available() == 1);
+  fifo.update();
+  fifo.update();
+  EXPECT(fifo.available() == 3);
+  EXPECT(fifo.peek() == 0x10);
+  EXPECT(fifo.read() == 0x10);
+  EXPECT(fifo.read() == 0x20);
+  EXPECT(fifo.read() == 0x30);
+  EXPECT(fifo.read() == -1);
+
+  RoverFifo tiny(4);
+  tiny.begin(115200);
+  EXPECT(tiny.write(1) == 1);
+  EXPECT(tiny.write(2) == 1);
+  EXPECT(tiny.write(3) == 1);
+  EXPECT(tiny.write(4) == 0);
+  g_test_micros = 0;
+  g_test_micros = 86;
+  int moved = 0;
+  for (int i = 0; i < 6; i++) {
+    const int before = tiny.available();
+    tiny.update();
+    if (tiny.available() != before) {
+      moved++;
+    }
+    g_test_micros += 86;
+  }
+  EXPECT(moved == 3);
+
+  // A full receive ring holds the next transmit byte instead of dropping it.
+  RoverFifo held(4);
+  held.begin(1000000);  // 10 us per byte
+  EXPECT(held.byteTimeUs() == 10);
+  EXPECT(held.write(1) == 1);
+  EXPECT(held.write(2) == 1);
+  g_test_micros = 10;
+  held.update();
+  EXPECT(held.write(3) == 1);
+  EXPECT(held.write(4) == 1);
+  g_test_micros = 20;
+  held.update();
+  g_test_micros = 30;
+  held.update();
+  EXPECT(held.available() == 3);
+  g_test_micros = 40;
+  held.update();
+  EXPECT(held.available() == 3);
+  EXPECT(held.read() == 1);
+  g_test_micros = 50;
+  held.update();
+  EXPECT(held.available() == 3);
+  EXPECT(held.read() == 2);
+  EXPECT(held.read() == 3);
+  EXPECT(held.read() == 4);
+}
+
+void testFifoLoopbackWithFault() {
+  g_test_micros = 1000;
+  g_acks = 0;
+  RoverFifo fifo(32);
+  RoverLink link(fifo);
+  RoverLinkConfig cfg;
+  cfg.baud = 115200;
+  cfg.rxPin = 9;
+  cfg.txPin = 10;
+  EXPECT(link.begin(cfg));
+  EXPECT(fifo.byteTimeUs() == 86);
+  EXPECT(!link.setPins(16, 17));
+  link.onAck(onAck);
+
+  const uint8_t payload[] = {0x34, 0x12};
+  EXPECT(link.send(0x11, payload, 2, ROVER_ACK_REQUEST));
+  bool saw = false;
+  RoverFrame frame;
+  for (int i = 0; i < 40; i++) {
+    link.update();
+    g_test_micros += fifo.byteTimeUs();
+    fifo.update();
+    if (link.read(frame)) {
+      saw = true;
+    }
+  }
+  EXPECT(saw);
+  EXPECT(frame.type == 0x11);
+  EXPECT(frame.ack == ROVER_ACK_REQUEST);
+  EXPECT(frame.length == 2);
+  EXPECT(frame.data[0] == 0x34);
+  EXPECT(frame.data[1] == 0x12);
+  EXPECT(g_acks == 1);
+
+  RoverFifo faultFifo(32);
+  RoverLink faulted(faultFifo);
+  EXPECT(faulted.begin());
+  RoverFaultConfig fault;
+  fault.mode = ROVER_FAULT_CRC;
+  fault.value = 0x00;
+  faulted.setFaults(fault);
+  EXPECT(faulted.send(0x22, payload, 2));
+  bool crcError = false;
+  bool delivered = false;
+  for (int i = 0; i < 30; i++) {
+    if (faulted.update() == ROVER_ERR_CRC) {
+      crcError = true;
+    }
+    g_test_micros += faultFifo.byteTimeUs();
+    faultFifo.update();
+    if (faulted.read(frame)) {
+      delivered = true;
+    }
+  }
+  EXPECT(crcError);
+  EXPECT(!delivered);
+  EXPECT(faulted.faultStats().applied == 1);
+}
+
+void testTwoFifosTalk() {
+  g_test_micros = 2000;
+  g_acks = 0;
+  RoverFifo toRight(32);
+  RoverFifo toLeft(32);
+  toRight.setPeer(toLeft);
+  toLeft.setPeer(toRight);
+  RoverLink left(toRight);
+  RoverLink right(toLeft);
+  EXPECT(left.begin());
+  EXPECT(right.begin());
+  left.onAck(onAck);
+
+  const uint8_t speed[] = {0xE8, 0x03};
+  EXPECT(left.send(0x11, speed, 2, ROVER_ACK_REQUEST));
+  bool got = false;
+  RoverFrame frame;
+  for (int i = 0; i < 50; i++) {
+    left.update();
+    right.update();
+    g_test_micros += toRight.byteTimeUs();
+    toRight.update();
+    toLeft.update();
+    if (right.read(frame)) {
+      got = true;
+    }
+  }
+  EXPECT(got);
+  EXPECT(frame.type == 0x11);
+  EXPECT(frame.ack == ROVER_ACK_REQUEST);
+  EXPECT(frame.length == 2);
+  EXPECT(frame.data[0] == 0xE8);
+  EXPECT(frame.data[1] == 0x03);
+  EXPECT(g_acks == 1);
+  EXPECT(!left.available());
+}
+
 void testEmptyReadLeavesFrameAlone() {
   MemorySerial serial;
   RoverLink link(serial);
@@ -940,6 +1106,9 @@ int main() {
   testFaultRateCountAndClear();
   testFaultRandomModesAndEmptyPayload();
   testFaultedFrameIsWhatGetsRetried();
+  testFifoTimingAndDepth();
+  testFifoLoopbackWithFault();
+  testTwoFifosTalk();
   testEmptyReadLeavesFrameAlone();
 
   if (g_failures == 0) {

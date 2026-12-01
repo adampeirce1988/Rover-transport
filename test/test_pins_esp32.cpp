@@ -94,6 +94,18 @@ int main() {
     return fail("GPIO39 was rejected as RX");
   }
 
+  RoverFifo fifo;
+  if (fifo.capacity() != 128) {
+    return fail("ESP32 fifo default is not 128");
+  }
+  RoverLink looped(fifo);
+  RoverLinkConfig badPins;
+  badPins.rxPin = 9;
+  badPins.txPin = 10;
+  if (!looped.begin(badPins) || fifo.byteTimeUs() != 40) {
+    return fail("fifo begin did not ignore pins and use 250000 baud");
+  }
+
   printf("ESP32 pin checks passed\n");
   return 0;
 }

@@ -182,6 +182,43 @@ void handleDiag(const char* line) {
 }
 ```
 
+## Testing with no wires
+
+`RoverFifo` is the old software FIFO. Bytes you send are queued, and `fifo.update()` moves one of them into the receive side after the time that byte would have taken on a real UART (86 microseconds at 115200, 40 at the default 250000). One slot in the ring is left empty. The depth is 128 bytes on the ESP32 and 64 on the Mega. Nothing is allocated if your sketch never creates one.
+
+Call `fifo.update()` once per loop, after `rover.update()`. Fault injection still runs, so a diag or self-test can damage frames and watch them come back.
+
+```cpp
+RoverFifo fifo;            // transmitted bytes come back here
+RoverLink rover(fifo);
+
+void setup() {
+  rover.begin();
+}
+
+void loop() {
+  rover.update();
+  fifo.update();
+  RoverFrame frame;
+  if (rover.read(frame)) {
+    // our own frame, looped back
+  }
+}
+```
+
+To pretend two boards are connected, point each fifo at the other:
+
+```cpp
+RoverFifo toRight;
+RoverFifo toLeft;
+toRight.setPeer(toLeft);
+toLeft.setPeer(toRight);
+RoverLink left(toRight);
+RoverLink right(toLeft);
+```
+
+`clearPeer()` makes a fifo loop back to itself again.
+
 ## Frame format
 
 | Offset | Field | Bytes | |
@@ -228,8 +265,8 @@ Those commands, sketch plus Arduino core, measure:
 
 | Board | Toolchain | Flash | RAM |
 | --- | --- | --- | --- |
-| Mega 2560 | atmelavr 5.3.0 | 5914 / 253952 bytes | 471 / 8192 bytes |
-| ESP32 | espressif32 9.0.0 | 288069 / 1310720 bytes | 23344 / 327680 bytes |
+| Mega 2560 | atmelavr 5.3.0 | 6038 / 253952 bytes | 475 / 8192 bytes |
+| ESP32 | espressif32 9.0.0 | 288141 / 1310720 bytes | 23352 / 327680 bytes |
 
 Arduino IDE: copy or symlink this folder into `Arduino/libraries/RoverTransport`, then `#include <RoverLink.h>`.
 

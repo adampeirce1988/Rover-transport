@@ -17,6 +17,7 @@ class Print {
  public:
   virtual ~Print() {}
   virtual size_t write(uint8_t data) = 0;
+  virtual void flush() {}
 };
 
 class Stream : public Print {
@@ -24,6 +25,7 @@ class Stream : public Print {
   virtual ~Stream() {}
   virtual int available() = 0;
   virtual int read() = 0;
+  virtual int peek() { return -1; }
 };
 
 // Enough of HardwareSerial for RoverLink::begin / update.

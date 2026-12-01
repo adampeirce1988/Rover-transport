@@ -51,8 +51,14 @@ void clearFrame(RoverFrame& frame) {
 
 }  // namespace
 
-RoverLink::RoverLink(HardwareSerial& port)
+RoverLink::RoverLink(HardwareSerial& port) : RoverLink(port, &port, nullptr) {}
+
+RoverLink::RoverLink(RoverFifo& fifo) : RoverLink(fifo, nullptr, &fifo) {}
+
+RoverLink::RoverLink(Stream& port, HardwareSerial* uart, RoverFifo* fifo)
     : port_(port),
+      uart_(uart),
+      fifo_(fifo),
       config_(),
       ackCallback_(nullptr),
       partial_(),
@@ -90,13 +96,14 @@ bool RoverLink::begin() { return begin(config_); }
 bool RoverLink::begin(const RoverLinkConfig& config) {
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
   // Refuse before touching the UART, so a bad pin cannot be pointed at flash.
-  if (!roverEsp32PinsOk(config.rxPin, config.txPin)) {
+  // A fifo has no pins, so this check does not apply to it.
+  if (uart_ != nullptr && !roverEsp32PinsOk(config.rxPin, config.txPin)) {
     return false;
   }
 #endif
   // On the Mega, rxPin and txPin are ignored. Serial1 stays on pins 18 and 19.
   config_ = config;
-  openUart();
+  openPort();
   started_ = true;
   return true;
 }
@@ -104,11 +111,14 @@ bool RoverLink::begin(const RoverLinkConfig& config) {
 void RoverLink::setBaud(uint32_t baud) {
   config_.baud = baud;
   if (started_) {
-    openUart();
+    openPort();
   }
 }
 
 bool RoverLink::setPins(int rxPin, int txPin) {
+  if (uart_ == nullptr) {
+    return false;
+  }
   if (!roverEsp32PinsOk(rxPin, txPin)) {
     return false;
   }
@@ -116,7 +126,7 @@ bool RoverLink::setPins(int rxPin, int txPin) {
   config_.txPin = txPin;
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
   if (started_) {
-    openUart();
+    openPort();
   }
 #endif
   return true;
@@ -254,12 +264,110 @@ void RoverLink::applyFault(RoverFrame& frame) {
   }
 }
 
-void RoverLink::openUart() {
+void RoverLink::openPort() {
+  if (fifo_ != nullptr) {
+    fifo_->begin(config_.baud);
+    return;
+  }
+  if (uart_ == nullptr) {
+    return;
+  }
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-  port_.begin(config_.baud, SERIAL_8N1, config_.rxPin, config_.txPin);
+  uart_->begin(config_.baud, SERIAL_8N1, config_.rxPin, config_.txPin);
 #else
-  port_.begin(config_.baud);
+  uart_->begin(config_.baud);
 #endif
+}
+
+RoverFifo::RoverFifo(uint16_t capacity)
+    : capacity_(capacity),
+      txHead_(0),
+      txTail_(0),
+      rxHead_(0),
+      rxTail_(0),
+      byteUs_(0),
+      lastMoveUs_(0),
+      peer_(nullptr) {
+  if (capacity_ < 2) {
+    capacity_ = 2;
+  }
+  if (capacity_ > kMaxCapacity) {
+    capacity_ = kMaxCapacity;
+  }
+  for (uint16_t i = 0; i < kMaxCapacity; i++) {
+    tx_[i] = 0;
+    rx_[i] = 0;
+  }
+}
+
+uint16_t RoverFifo::next(uint16_t index) const {
+  index++;
+  if (index >= capacity_) {
+    index = 0;
+  }
+  return index;
+}
+
+void RoverFifo::begin(uint32_t baud) {
+  if (baud == 0) {
+    baud = 1;
+  }
+  // 10 bits for 8N1. The old code added 0.5 after the integer division,
+  // which does not change the result. 115200 baud -> 86 us.
+  byteUs_ = (10UL * 1000000UL) / baud;
+  if (byteUs_ == 0) {
+    byteUs_ = 1;
+  }
+}
+
+void RoverFifo::setPeer(RoverFifo& peer) { peer_ = (&peer == this) ? nullptr : &peer; }
+
+void RoverFifo::clearPeer() { peer_ = nullptr; }
+
+size_t RoverFifo::write(uint8_t byte) {
+  if (next(txHead_) == txTail_) {
+    return 0;
+  }
+  tx_[txHead_] = byte;
+  txHead_ = next(txHead_);
+  return 1;
+}
+
+int RoverFifo::available() {
+  return static_cast<int>((rxHead_ + capacity_ - rxTail_) % capacity_);
+}
+
+int RoverFifo::peek() {
+  if (rxTail_ == rxHead_) {
+    return -1;
+  }
+  return rx_[rxTail_];
+}
+
+int RoverFifo::read() {
+  if (rxTail_ == rxHead_) {
+    return -1;
+  }
+  const uint8_t byte = rx_[rxTail_];
+  rxTail_ = next(rxTail_);
+  return byte;
+}
+
+void RoverFifo::update() {
+  if (txHead_ == txTail_ || byteUs_ == 0) {
+    return;
+  }
+  RoverFifo* dest = (peer_ != nullptr) ? peer_ : this;
+  if (dest->next(dest->rxHead_) == dest->rxTail_) {
+    return;
+  }
+  const uint32_t elapsed = micros() - lastMoveUs_;
+  if (elapsed >= byteUs_) {
+    dest->rx_[dest->rxHead_] = tx_[txTail_];
+    lastMoveUs_ += byteUs_;
+    dest->rxHead_ = dest->next(dest->rxHead_);
+    txTail_ = next(txTail_);
+  }
 }
 
 bool RoverLink::send(uint8_t type, const uint8_t* data, uint8_t length, uint8_t ack) {

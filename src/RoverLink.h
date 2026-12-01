@@ -149,6 +149,58 @@ constexpr bool roverEsp32PinsOk(int rxPin, int txPin) {
 // The defaults above have to stay on legal ESP32 pads.
 static_assert(roverEsp32PinsOk(26, 27), "Default ESP32 pins GPIO26/GPIO27 must stay legal");
 
+// In-memory UART. Same behaviour as the old software FIFO: one byte moves
+// from the transmit ring to the receive ring on each update(), after the
+// 8N1 byte time at the baud you pass to begin(). One slot is left empty.
+// Depth is 128 on the ESP32 and 64 on the Mega, unless you pass another size.
+// With no peer, transmitted bytes come back to this same fifo (loopback).
+// setPeer() aims them at another fifo so two links can talk with no wires.
+// A sketch that never constructs one pays nothing for it.
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+static const uint16_t ROVER_FIFO_DEFAULT = 128;
+#else
+static const uint16_t ROVER_FIFO_DEFAULT = 64;
+#endif
+
+class RoverFifo : public Stream {
+ public:
+  static const uint16_t kMaxCapacity = 128;
+
+  explicit RoverFifo(uint16_t capacity = ROVER_FIFO_DEFAULT);
+
+  // Sets how long one byte takes. 115200 baud is 86 us. baud 0 is treated as 1.
+  void begin(uint32_t baud);
+  // Move at most one queued byte. Call once per loop(), after rover.update().
+  void update();
+
+  // Deliver transmitted bytes to peer instead of looping them back here.
+  void setPeer(RoverFifo& peer);
+  void clearPeer();
+
+  uint32_t byteTimeUs() const { return byteUs_; }
+  uint16_t capacity() const { return capacity_; }
+
+  int available() override;
+  int read() override;
+  int peek() override;
+  size_t write(uint8_t byte) override;
+  void flush() override {}
+
+ private:
+  uint16_t next(uint16_t index) const;
+
+  uint8_t tx_[kMaxCapacity];
+  uint8_t rx_[kMaxCapacity];
+  uint16_t capacity_;
+  uint16_t txHead_;
+  uint16_t txTail_;
+  uint16_t rxHead_;
+  uint16_t rxTail_;
+  uint32_t byteUs_;
+  uint32_t lastMoveUs_;
+  RoverFifo* peer_;
+};
+
 // One link on one UART.
 //
 //   RoverLink rover(Serial1);   // not "link" — that name clashes on the ESP32
@@ -159,11 +211,15 @@ static_assert(roverEsp32PinsOk(26, 27), "Default ESP32 pins GPIO26/GPIO27 must s
 class RoverLink {
  public:
   explicit RoverLink(HardwareSerial& port);
+  // Same link, but bytes stay in fifo instead of a UART. begin() sets the
+  // fifo's byte time from the baud and does not touch pins.
+  explicit RoverLink(RoverFifo& fifo);
 
-  // Open the UART. Uses the config already stored (the defaults, unless a
-  // setter changed them). On ESP32, returns false and leaves the UART
-  // untouched when a pin is negative, in GPIO6-11, or TX is GPIO34-39.
+  // Open the port. Uses the config already stored (the defaults, unless a
+  // setter changed them). On an ESP32 UART, returns false and leaves the
+  // UART untouched when a pin is negative, in GPIO6-11, or TX is GPIO34-39.
   // On the Mega, pins are ignored and this opens Serial1 at config.baud.
+  // On a RoverFifo, pins are ignored and this only sets the byte time.
   bool begin();
   bool begin(const RoverLinkConfig& config);
 
@@ -233,7 +289,9 @@ class RoverLink {
     RX_CRC
   };
 
-  void openUart();
+  RoverLink(Stream& port, HardwareSerial* uart, RoverFifo* fifo);
+
+  void openPort();
   void queueResponse(uint8_t type, uint8_t id);
   void applyFault(RoverFrame& frame);
   uint32_t faultRandom(uint32_t minInclusive, uint32_t maxExclusive);
@@ -244,7 +302,9 @@ class RoverLink {
   bool gapExpired() const;
   uint32_t nowUs() const;
 
-  HardwareSerial& port_;
+  Stream& port_;
+  HardwareSerial* uart_;
+  RoverFifo* fifo_;
   RoverLinkConfig config_;
   void (*ackCallback_)();
 
